@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.4.0")
+app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.4.1")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -34,7 +34,7 @@ class ParaphraseRequest(BaseModel):
 
 class GrammarRequest(BaseModel):
     text: str
-    style: str = "academic"  # academic | general | concise
+    style: str = "academic"
 
 
 class DetectRequest(BaseModel):
@@ -43,7 +43,7 @@ class DetectRequest(BaseModel):
 
 class CitationRequest(BaseModel):
     source_text: str
-    style: str = "APA 7th"  # APA 7th | IEEE | MLA 9th | Chicago | BibTeX
+    style: str = "APA 7th"
 
 
 def build_system_prompt(
@@ -99,7 +99,6 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
     global WORKING_PROVIDER
     errors = []
     async with httpx.AsyncClient(timeout=15.0) as client:
-        # 1. Try cached fastest model first
         if WORKING_PROVIDER:
             kind, model = WORKING_PROVIDER
             try:
@@ -134,7 +133,6 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
             except Exception:
                 WORKING_PROVIDER = None
 
-        # 2. Gemini: prioritize fastest flash-lite/flash models
         if GEMINI_API_KEY:
             try:
                 list_r = await client.get(
@@ -167,7 +165,6 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
             except Exception as e:
                 errors.append(f"Gemini err: {str(e)[:60]}")
 
-        # 3. Groq backup
         if GROQ_API_KEY:
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
             try:
@@ -361,7 +358,7 @@ async def api_cite(req: CitationRequest):
 async def api_status():
     return {
         "status": "ok",
-        "version": "1.4.0",
+        "version": "1.4.1",
         "gemini_ready": bool(GEMINI_API_KEY),
         "groq_ready": bool(GROQ_API_KEY),
     }
@@ -373,197 +370,238 @@ async def health():
 
 
 UI_HTML = """<!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Citeloom • Academic Writing Suite</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = { darkMode: 'class' }
+  </script>
+  <style>
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
 </head>
-<body class="min-h-screen bg-slate-50 text-slate-800 flex flex-col">
-  <header class="h-14 bg-white border-b border-slate-200 px-5 flex items-center justify-between gap-4">
-    <div class="flex items-center gap-2.5">
-      <div class="w-8 h-8 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center">C</div>
-      <div>
-        <span class="font-bold text-lg text-slate-900">Cite<span class="text-emerald-600">loom</span></span>
-        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.4</span>
+<body class="min-h-screen bg-gradient-to-br from-slate-50 via-white to-slate-100 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950 text-slate-800 dark:text-slate-100 flex flex-col transition-colors duration-200">
+  <!-- HEADER -->
+  <header class="sticky top-0 z-20 bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+    <div class="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5 shrink-0">
+        <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white font-bold flex items-center justify-center shadow-sm">C</div>
+        <div class="leading-tight">
+          <span class="font-bold text-lg tracking-tight text-slate-900 dark:text-white">Cite<span class="text-emerald-600 dark:text-emerald-400">loom</span></span>
+          <span class="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hidden sm:inline">v1.4.1</span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <span id="statusBadge" class="text-[11px] px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hidden sm:inline-block">Checking...</span>
+        <button onclick="toggleTheme()" id="themeBtn" title="Toggle Dark/Light mode"
+          class="w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center justify-center text-base transition">
+          🌙
+        </button>
       </div>
     </div>
 
-    <nav class="flex items-center bg-slate-100 p-1 rounded-lg text-xs font-medium overflow-x-auto">
-      <button id="tabParaphrase" onclick="switchTool('paraphrase')" class="px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm whitespace-nowrap">Paraphraser</button>
-      <button id="tabGrammar" onclick="switchTool('grammar')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900 whitespace-nowrap">Grammar Checker</button>
-      <button id="tabDetect" onclick="switchTool('detect')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900 whitespace-nowrap">AI Detector</button>
-      <button id="tabCite" onclick="switchTool('cite')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900 whitespace-nowrap">Citations</button>
-    </nav>
-
-    <span id="statusBadge" class="text-xs px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 hidden md:inline-block">Checking...</span>
+    <!-- COLOR-CODED TOOL NAVIGATION (Mobile scrollable) -->
+    <div class="max-w-6xl mx-auto px-4 pb-2.5">
+      <nav class="flex items-center gap-2 overflow-x-auto no-scrollbar text-xs font-semibold">
+        <button id="tabParaphrase" onclick="switchTool('paraphrase')"
+          class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 text-white shadow-sm whitespace-nowrap transition">
+          <span>✍️</span><span>Paraphraser</span>
+        </button>
+        <button id="tabGrammar" onclick="switchTool('grammar')"
+          class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-slate-700 whitespace-nowrap transition">
+          <span>✅</span><span>Grammar</span>
+        </button>
+        <button id="tabDetect" onclick="switchTool('detect')"
+          class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-amber-50 dark:hover:bg-slate-700 whitespace-nowrap transition">
+          <span>🔍</span><span>AI Detector</span>
+        </button>
+        <button id="tabCite" onclick="switchTool('cite')"
+          class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-purple-50 dark:hover:bg-slate-700 whitespace-nowrap transition">
+          <span>📚</span><span>Citations</span>
+        </button>
+      </nav>
+    </div>
   </header>
 
-  <!-- TOOL 1: PARAPHRASER -->
-  <main id="toolParaphrase" class="flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 bg-slate-50 flex flex-wrap items-center gap-1.5 text-xs">
+  <!-- TOOL 1: PARAPHRASER (EMERALD) -->
+  <main id="toolParaphrase" class="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-emerald-50/50 dark:bg-emerald-950/20 flex flex-wrap items-center gap-1.5 text-xs">
         <button onclick="setMode('standard', this)" class="m-btn px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium">Standard</button>
-        <button onclick="setMode('fluency', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Fluency</button>
-        <button onclick="setMode('academic', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Academic</button>
-        <button onclick="setMode('formal', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Formal</button>
-        <button onclick="setMode('humanize', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Humanize</button>
-        <button onclick="setMode('shorten', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Shorten</button>
-        <button onclick="setMode('my_style', this)" class="m-btn px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">✍️ My Style</button>
-        <select id="synLevel" class="ml-auto border border-slate-200 rounded px-2 py-0.5 bg-white">
+        <button onclick="setMode('fluency', this)" class="m-btn px-2.5 py-1 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">Fluency</button>
+        <button onclick="setMode('academic', this)" class="m-btn px-2.5 py-1 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">Academic</button>
+        <button onclick="setMode('formal', this)" class="m-btn px-2.5 py-1 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">Formal</button>
+        <button onclick="setMode('humanize', this)" class="m-btn px-2.5 py-1 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">Humanize</button>
+        <button onclick="setMode('shorten', this)" class="m-btn px-2.5 py-1 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">Shorten</button>
+        <button onclick="setMode('my_style', this)" class="m-btn px-2.5 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-medium">🧬 My Style</button>
+        <select id="synLevel" class="ml-auto border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-0.5 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200">
           <option value="low">Low</option>
           <option value="medium" selected>Medium</option>
           <option value="high">High</option>
         </select>
       </div>
 
-      <div id="styleBox" class="hidden p-3 bg-indigo-50 border-b border-indigo-100 space-y-2 text-xs">
+      <div id="styleBox" class="hidden p-3 bg-indigo-50 dark:bg-indigo-950/30 border-b border-indigo-100 dark:border-indigo-900 space-y-2 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5">
-            <span class="font-semibold text-indigo-900">Subject Profile:</span>
-            <select id="subjectSelect" onchange="loadSubjectSample()" class="border border-indigo-200 rounded px-2 py-0.5 bg-white text-indigo-900 font-medium"></select>
-            <button onclick="addNewSubject()" class="px-2 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100">+ New</button>
+            <span class="font-semibold text-indigo-900 dark:text-indigo-200">Subject Profile:</span>
+            <select id="subjectSelect" onchange="loadSubjectSample()" class="border border-indigo-200 dark:border-indigo-700 rounded px-2 py-0.5 bg-white dark:bg-slate-800 text-indigo-900 dark:text-indigo-200 font-medium"></select>
+            <button onclick="addNewSubject()" class="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100">+ New</button>
           </div>
-          <span id="saveNote" class="text-[11px] text-emerald-700 hidden">Saved ✓</span>
+          <span id="saveNote" class="text-[11px] text-emerald-700 dark:text-emerald-400 hidden">Saved ✓</span>
         </div>
         <textarea id="styleSample" rows="2" oninput="saveSubjectSample()"
           placeholder="Paste 1–2 of your own English or Hindi/Hinglish sentences for this subject..."
-          class="w-full p-2 border border-indigo-200 rounded bg-white"></textarea>
-        <label class="flex items-center gap-1.5 text-indigo-800 cursor-pointer">
+          class="w-full p-2 border border-indigo-200 dark:border-indigo-800 rounded-lg bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100"></textarea>
+        <label class="flex items-center gap-1.5 text-indigo-800 dark:text-indigo-300 cursor-pointer">
           <input type="checkbox" id="hindiToggle" class="rounded border-indigo-300" />
           <span>Input is Hindi / Hinglish → Convert to simple, short English</span>
         </label>
       </div>
 
-      <textarea id="inputText" rows="12" placeholder="Paste your paragraph (English, Hindi, or Hinglish) here..."
-        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
+      <textarea id="inputText" rows="10" oninput="updateStats('inputText', 'paraStats')" placeholder="Paste your paragraph (English, Hindi, or Hinglish) here..."
+        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none bg-transparent focus:outline-none placeholder:text-slate-400"></textarea>
 
-      <div class="p-3 border-t border-slate-100 flex items-center justify-between gap-2 bg-white">
-        <input id="freezeWords" type="text" placeholder="Lock words (optional): e.g. Geobacter, COD, pH"
-          class="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg" />
+      <div class="px-4 py-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-400 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
+        <span id="paraStats">0 words • 0 min read</span>
+      </div>
+
+      <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 bg-white dark:bg-slate-900">
+        <input id="freezeWords" type="text" placeholder="Lock words: e.g. Geobacter, COD, pH"
+          class="flex-1 px-3 py-2 text-xs border border-slate-200 dark:border-slate-700 rounded-xl bg-slate-50 dark:bg-slate-800" />
         <button onclick="runParaphrase()" id="runBtn"
-          class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
+          class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold shadow-sm transition">
           Paraphrase
         </button>
       </div>
     </section>
 
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-slate-800">Paraphrased Output</h2>
-        <span id="metaInfo" class="text-xs text-slate-500"></span>
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-emerald-50/50 dark:bg-emerald-950/20 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-emerald-900 dark:text-emerald-200">✍️ Paraphrased Output</h2>
+        <span id="metaInfo" class="text-[11px] text-slate-500 dark:text-slate-400"></span>
       </div>
-      <div id="outputBox" class="flex-1 p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-700">
+      <div id="outputBox" class="flex-1 p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-700 dark:text-slate-200 min-h-[220px]">
         Your rewritten text will appear here.
       </div>
-      <div class="p-3 border-t border-slate-100 flex justify-end gap-2">
-        <button onclick="navigator.clipboard.writeText(document.getElementById('outputBox').innerText)"
-          class="px-4 py-1.5 rounded-lg bg-slate-800 text-white text-xs">Copy</button>
+      <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+        <button onclick="copyText('outputBox', this)"
+          class="px-4 py-1.5 rounded-xl bg-slate-800 dark:bg-slate-700 hover:bg-slate-900 text-white text-xs font-medium transition">Copy Output</button>
       </div>
     </section>
   </main>
 
-  <!-- TOOL 2: GRAMMAR CHECKER -->
-  <main id="toolGrammar" class="hidden flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-xs">
-        <span class="font-semibold text-slate-700">Input Text</span>
-        <select id="grammarStyle" class="border border-slate-200 rounded px-2 py-0.5 bg-white">
+  <!-- TOOL 2: GRAMMAR CHECKER (BLUE) -->
+  <main id="toolGrammar" class="hidden flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-blue-50/60 dark:bg-blue-950/20 flex items-center justify-between text-xs">
+        <span class="font-semibold text-blue-900 dark:text-blue-200">Input Text</span>
+        <select id="grammarStyle" class="border border-blue-200 dark:border-blue-800 rounded-lg px-2 py-0.5 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200">
           <option value="academic" selected>Academic Polish</option>
           <option value="general">General Fix</option>
           <option value="concise">Fix + Concise</option>
         </select>
       </div>
-      <textarea id="grammarInput" rows="12" placeholder="Paste your draft here to check grammar, spelling, capitalization, and punctuation..."
-        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
-      <div class="p-3 border-t border-slate-100 flex items-center justify-between bg-white">
-        <span class="text-xs text-slate-400">Preserves citations & technical terms</span>
+      <textarea id="grammarInput" rows="10" oninput="updateStats('grammarInput', 'grammarStats')" placeholder="Paste your draft here to check grammar, spelling, capitalization, and punctuation..."
+        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none bg-transparent focus:outline-none placeholder:text-slate-400"></textarea>
+      <div class="px-4 py-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-400 bg-slate-50/50 dark:bg-slate-900/50">
+        <span id="grammarStats">0 words • 0 min read</span>
+      </div>
+      <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between bg-white dark:bg-slate-900">
+        <span class="text-xs text-slate-400 hidden sm:inline">Preserves citations & technical terms</span>
         <button onclick="runGrammar()" id="grammarBtn"
-          class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
+          class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-sm transition">
           Check Grammar
         </button>
       </div>
     </section>
 
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-slate-800">Corrected Text</h2>
-        <span id="grammarMeta" class="text-xs text-slate-500"></span>
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-blue-50/60 dark:bg-blue-950/20 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-blue-900 dark:text-blue-200">✅ Corrected Text</h2>
+        <span id="grammarMeta" class="text-[11px] text-slate-500 dark:text-slate-400"></span>
       </div>
-      <div id="grammarOutput" class="p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-700 border-b border-slate-100 min-h-[180px]">
+      <div id="grammarOutput" class="p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-700 dark:text-slate-200 border-b border-slate-100 dark:border-slate-800 min-h-[160px]">
         Your corrected text will appear here.
       </div>
-      <div class="p-3 bg-slate-50 flex-1 overflow-y-auto max-h-64">
-        <h3 class="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-2">Detected Issues & Fixes</h3>
-        <div id="issuesList" class="space-y-2 text-xs text-slate-600">No checks run yet.</div>
+      <div class="p-3 bg-slate-50 dark:bg-slate-950/40 flex-1 overflow-y-auto max-h-64">
+        <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">Detected Issues & Fixes</h3>
+        <div id="issuesList" class="space-y-2 text-xs text-slate-600 dark:text-slate-300">No checks run yet.</div>
       </div>
-      <div class="p-3 border-t border-slate-100 flex justify-end">
-        <button onclick="navigator.clipboard.writeText(document.getElementById('grammarOutput').innerText)"
-          class="px-4 py-1.5 rounded-lg bg-slate-800 text-white text-xs">Copy Corrected</button>
+      <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+        <button onclick="copyText('grammarOutput', this)"
+          class="px-4 py-1.5 rounded-xl bg-slate-800 dark:bg-slate-700 hover:bg-slate-900 text-white text-xs font-medium transition">Copy Corrected</button>
       </div>
     </section>
   </main>
 
-  <!-- TOOL 3: AI DETECTOR -->
-  <main id="toolDetect" class="hidden flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-xs">
-        <span class="font-semibold text-slate-700">Text to Analyze</span>
-        <span class="text-slate-400">Min 15 words recommended</span>
+  <!-- TOOL 3: AI DETECTOR (AMBER) -->
+  <main id="toolDetect" class="hidden flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-amber-50/60 dark:bg-amber-950/20 flex items-center justify-between text-xs">
+        <span class="font-semibold text-amber-900 dark:text-amber-200">Text to Analyze</span>
+        <span class="text-amber-700/70 dark:text-amber-300/70">Min 15 words</span>
       </div>
-      <textarea id="detectInput" rows="12" placeholder="Paste an essay, abstract, or paragraph to estimate AI-generation likelihood..."
-        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
-      <div class="p-3 border-t border-slate-100 flex items-center justify-between bg-white">
-        <span class="text-xs text-slate-400">Estimate only — not definitive proof</span>
+      <textarea id="detectInput" rows="10" oninput="updateStats('detectInput', 'detectStatsInput')" placeholder="Paste an essay, abstract, or paragraph to estimate AI-generation likelihood..."
+        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none bg-transparent focus:outline-none placeholder:text-slate-400"></textarea>
+      <div class="px-4 py-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-400 bg-slate-50/50 dark:bg-slate-900/50">
+        <span id="detectStatsInput">0 words • 0 min read</span>
+      </div>
+      <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between bg-white dark:bg-slate-900">
+        <span class="text-xs text-slate-400 hidden sm:inline">Estimate only — not definitive proof</span>
         <button onclick="runDetect()" id="detectBtn"
-          class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
+          class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-sm font-semibold shadow-sm transition">
           Scan Text
         </button>
       </div>
     </section>
 
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-slate-800">AI Detection Report</h2>
-        <span id="detectMeta" class="text-xs text-slate-500"></span>
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-amber-50/60 dark:bg-amber-950/20 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-amber-900 dark:text-amber-200">🔍 AI Detection Report</h2>
+        <span id="detectMeta" class="text-[11px] text-slate-500 dark:text-slate-400"></span>
       </div>
       <div class="p-4 space-y-4 flex-1 overflow-y-auto">
-        <div class="p-4 rounded-xl bg-slate-50 border border-slate-200">
+        <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
           <div class="flex items-end justify-between mb-2">
             <div>
-              <div class="text-xs text-slate-500 uppercase tracking-wide font-semibold">Estimated AI Likelihood</div>
-              <div id="detectVerdict" class="text-sm font-semibold text-slate-700 mt-0.5">Waiting for scan...</div>
+              <div class="text-[10px] text-slate-500 dark:text-slate-400 uppercase tracking-wide font-semibold">Estimated AI Likelihood</div>
+              <div id="detectVerdict" class="text-sm font-semibold text-slate-700 dark:text-slate-200 mt-0.5">Waiting for scan...</div>
             </div>
-            <div id="detectScore" class="text-3xl font-bold text-slate-800">--%</div>
+            <div id="detectScore" class="text-3xl font-bold text-slate-800 dark:text-white">--%</div>
           </div>
-          <div class="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+          <div class="w-full h-2.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
             <div id="detectBar" class="h-full bg-emerald-500 transition-all duration-500" style="width: 0%"></div>
           </div>
-          <div id="detectStats" class="mt-3 text-[11px] text-slate-500 flex gap-4"></div>
+          <div id="detectStats" class="mt-3 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-4 gap-y-1"></div>
         </div>
 
-        <p id="detectSummary" class="text-xs leading-relaxed text-slate-600"></p>
+        <p id="detectSummary" class="text-xs leading-relaxed text-slate-600 dark:text-slate-300"></p>
 
         <div>
-          <h3 class="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-2">Flagged Sentences</h3>
-          <div id="flaggedList" class="space-y-2 text-xs text-slate-600">No scan run yet.</div>
+          <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">Flagged Sentences</h3>
+          <div id="flaggedList" class="space-y-2 text-xs text-slate-600 dark:text-slate-300">No scan run yet.</div>
         </div>
 
         <div id="tipsBox" class="hidden">
-          <h3 class="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-2">How to Sound More Natural</h3>
-          <ul id="tipsList" class="list-disc pl-4 space-y-1 text-xs text-slate-600"></ul>
+          <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">How to Sound More Natural</h3>
+          <ul id="tipsList" class="list-disc pl-4 space-y-1 text-xs text-slate-600 dark:text-slate-300"></ul>
         </div>
       </div>
     </section>
   </main>
 
-  <!-- TOOL 4: CITATION GENERATOR -->
-  <main id="toolCite" class="hidden flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-xs">
-        <span class="font-semibold text-slate-700">Source Details</span>
-        <select id="citeStyle" class="border border-slate-200 rounded px-2 py-0.5 bg-white font-medium text-emerald-800">
+  <!-- TOOL 4: CITATION GENERATOR (PURPLE) -->
+  <main id="toolCite" class="hidden flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-purple-50/60 dark:bg-purple-950/20 flex items-center justify-between text-xs">
+        <span class="font-semibold text-purple-900 dark:text-purple-200">Source Details</span>
+        <select id="citeStyle" class="border border-purple-200 dark:border-purple-800 rounded-lg px-2 py-0.5 bg-white dark:bg-slate-800 font-medium text-purple-800 dark:text-purple-200">
           <option value="APA 7th" selected>APA 7th</option>
           <option value="IEEE">IEEE</option>
           <option value="MLA 9th">MLA 9th</option>
@@ -572,46 +610,46 @@ UI_HTML = """<!DOCTYPE html>
         </select>
       </div>
       <textarea id="citeInput" rows="10"
-        placeholder="Paste a paper's details (authors, title, journal, year, volume, pages), DOI, or URL...&#10;&#10;Example:&#10;Logan, B. E., et al. (2006). Microbial fuel cells: Methodology and technology. Environmental Science & Technology, 40(17), 5181-5192. doi:10.1021/es0605016"
-        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
-      <div class="p-3 border-t border-slate-100 flex items-center justify-between bg-white">
-        <span class="text-xs text-slate-400">Always double-check final citations</span>
+        placeholder="Paste a paper's details (authors, title, journal, year, volume, pages), DOI, or URL..."
+        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none bg-transparent focus:outline-none placeholder:text-slate-400"></textarea>
+      <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between bg-white dark:bg-slate-900">
+        <span class="text-xs text-slate-400 hidden sm:inline">Always double-check final citations</span>
         <button onclick="runCite()" id="citeBtn"
-          class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
+          class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-sm font-semibold shadow-sm transition">
           Generate Citation
         </button>
       </div>
     </section>
 
-    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-slate-800">Formatted Citations</h2>
-        <span id="citeMeta" class="text-xs text-slate-500"></span>
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-purple-50/60 dark:bg-purple-950/20 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-purple-900 dark:text-purple-200">📚 Formatted Citations</h2>
+        <span id="citeMeta" class="text-[11px] text-slate-500 dark:text-slate-400"></span>
       </div>
       <div class="p-4 space-y-4 flex-1 overflow-y-auto">
-        <div class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
+        <div class="p-3.5 rounded-xl bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800">
           <div class="flex items-center justify-between mb-1.5">
-            <span id="citeSelectedLabel" class="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">Selected Format</span>
-            <button onclick="navigator.clipboard.writeText(document.getElementById('citeSelected').innerText)"
-              class="text-[11px] px-2 py-0.5 rounded bg-emerald-700 text-white">Copy</button>
+            <span id="citeSelectedLabel" class="text-[11px] font-semibold uppercase tracking-wide text-purple-800 dark:text-purple-300">Selected Format</span>
+            <button onclick="copyText('citeSelected', this)"
+              class="text-[11px] px-2.5 py-0.5 rounded-lg bg-purple-700 text-white">Copy</button>
           </div>
-          <div id="citeSelected" class="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">Your formatted citation will appear here.</div>
+          <div id="citeSelected" class="text-sm text-slate-800 dark:text-slate-100 whitespace-pre-wrap leading-relaxed">Your formatted citation will appear here.</div>
         </div>
 
-        <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+        <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2">
           <div>
-            <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-500">In-Text Citation</div>
-            <div id="citeInText" class="text-sm font-medium text-slate-800 mt-0.5">--</div>
+            <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">In-Text Citation</div>
+            <div id="citeInText" class="text-sm font-medium text-slate-800 dark:text-slate-100 mt-0.5">--</div>
           </div>
-          <button onclick="navigator.clipboard.writeText(document.getElementById('citeInText').innerText)"
-            class="text-[11px] px-2.5 py-1 rounded bg-slate-800 text-white">Copy</button>
+          <button onclick="copyText('citeInText', this)"
+            class="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 dark:bg-slate-700 text-white shrink-0">Copy</button>
         </div>
 
-        <p id="citeNote" class="text-xs text-amber-700 hidden"></p>
+        <p id="citeNote" class="text-xs text-amber-700 dark:text-amber-400 hidden"></p>
 
         <div>
-          <h3 class="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-2">All Formats</h3>
-          <div id="citeAllList" class="space-y-2 text-xs">No citation generated yet.</div>
+          <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">All Formats</h3>
+          <div id="citeAllList" class="space-y-2 text-xs text-slate-600 dark:text-slate-300">No citation generated yet.</div>
         </div>
       </div>
     </section>
@@ -620,20 +658,57 @@ UI_HTML = """<!DOCTYPE html>
   <script>
     let currentMode = 'standard';
     const STORAGE_KEY = 'citeloom_style_profiles_v1';
+    const THEME_KEY = 'citeloom_theme';
+
+    function applyTheme(dark) {
+      document.documentElement.classList.toggle('dark', dark);
+      document.getElementById('themeBtn').textContent = dark ? '☀️' : '🌙';
+    }
+    function toggleTheme() {
+      const dark = !document.documentElement.classList.contains('dark');
+      localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
+      applyTheme(dark);
+    }
+    applyTheme(localStorage.getItem(THEME_KEY) === 'dark');
+
+    function updateStats(inputId, statsId) {
+      const txt = document.getElementById(inputId).value.trim();
+      const words = txt ? txt.split(/\\s+/).length : 0;
+      const mins = Math.max(0, Math.ceil(words / 200));
+      document.getElementById(statsId).textContent = `${words} word${words === 1 ? '' : 's'} • ${words === 0 ? 0 : mins} min read`;
+    }
+
+    function copyText(elId, btn) {
+      const text = document.getElementById(elId).innerText;
+      navigator.clipboard.writeText(text);
+      const old = btn.textContent;
+      btn.textContent = 'Copied ✓';
+      setTimeout(() => btn.textContent = old, 1200);
+    }
+
+    function formatMarkdownItalics(str) {
+      const safe = String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      return safe
+        .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')
+        .replace(/\\*([^*]+)\\*/g, '<em>$1</em>');
+    }
 
     function switchTool(tool) {
       const tabs = {
-        paraphrase: ['toolParaphrase', 'tabParaphrase'],
-        grammar: ['toolGrammar', 'tabGrammar'],
-        detect: ['toolDetect', 'tabDetect'],
-        cite: ['toolCite', 'tabCite'],
+        paraphrase: ['toolParaphrase', 'tabParaphrase', 'bg-emerald-600'],
+        grammar: ['toolGrammar', 'tabGrammar', 'bg-blue-600'],
+        detect: ['toolDetect', 'tabDetect', 'bg-amber-500'],
+        cite: ['toolCite', 'tabCite', 'bg-purple-600'],
       };
-      Object.entries(tabs).forEach(([key, [mainId, tabId]]) => {
+      Object.entries(tabs).forEach(([key, [mainId, tabId, activeColor]]) => {
         const active = key === tool;
         document.getElementById(mainId).classList.toggle('hidden', !active);
         document.getElementById(tabId).className = active
-          ? 'px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm whitespace-nowrap'
-          : 'px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900 whitespace-nowrap';
+          ? `flex items-center gap-1.5 px-3.5 py-2 rounded-xl ${activeColor} text-white shadow-sm whitespace-nowrap transition`
+          : 'flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 whitespace-nowrap transition';
       });
     }
 
@@ -642,20 +717,11 @@ UI_HTML = """<!DOCTYPE html>
         const raw = localStorage.getItem(STORAGE_KEY);
         if (raw) return JSON.parse(raw);
       } catch (e) {}
-      return {
-        "General": "",
-        "Chemistry": "",
-        "Biology": "",
-        "Electrical Engineering": ""
-      };
+      return { "General": "", "Chemistry": "", "Biology": "", "Electrical Engineering": "" };
     }
-
     function saveProfiles(profiles) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(profiles));
-      } catch (e) {}
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(profiles)); } catch (e) {}
     }
-
     function initSubjects() {
       const profiles = getProfiles();
       const sel = document.getElementById('subjectSelect');
@@ -663,20 +729,16 @@ UI_HTML = """<!DOCTYPE html>
       sel.innerHTML = '';
       Object.keys(profiles).forEach(sub => {
         const opt = document.createElement('option');
-        opt.value = sub;
-        opt.textContent = sub;
-        sel.appendChild(opt);
+        opt.value = sub; opt.textContent = sub; sel.appendChild(opt);
       });
       if (profiles[current] !== undefined) sel.value = current;
       loadSubjectSample();
     }
-
     function loadSubjectSample() {
       const profiles = getProfiles();
       const sub = document.getElementById('subjectSelect').value;
       document.getElementById('styleSample').value = profiles[sub] || '';
     }
-
     function saveSubjectSample() {
       const profiles = getProfiles();
       const sub = document.getElementById('subjectSelect').value;
@@ -686,16 +748,12 @@ UI_HTML = """<!DOCTYPE html>
       note.classList.remove('hidden');
       setTimeout(() => note.classList.add('hidden'), 1200);
     }
-
     function addNewSubject() {
       const name = prompt('Enter new subject name (e.g., Physics, Civil, Law):');
       if (!name || !name.trim()) return;
       const clean = name.trim();
       const profiles = getProfiles();
-      if (profiles[clean] === undefined) {
-        profiles[clean] = '';
-        saveProfiles(profiles);
-      }
+      if (profiles[clean] === undefined) { profiles[clean] = ''; saveProfiles(profiles); }
       initSubjects();
       document.getElementById('subjectSelect').value = clean;
       loadSubjectSample();
@@ -718,7 +776,7 @@ UI_HTML = """<!DOCTYPE html>
     function setMode(mode, btn) {
       currentMode = mode;
       document.querySelectorAll('.m-btn').forEach(b => {
-        b.className = 'm-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700';
+        b.className = 'm-btn px-2.5 py-1 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200';
       });
       btn.className = mode === 'my_style'
         ? 'm-btn px-2.5 py-1 rounded-full bg-indigo-600 text-white font-medium'
@@ -732,21 +790,13 @@ UI_HTML = """<!DOCTYPE html>
       const meta = document.getElementById('metaInfo');
       const btn = document.getElementById('runBtn');
       if (!text) return alert('Please paste some text first.');
-
-      btn.disabled = true;
-      btn.textContent = 'Working...';
-      out.textContent = 'Rewriting your text...';
-      meta.textContent = '';
-
+      btn.disabled = true; btn.textContent = 'Working...'; out.textContent = 'Rewriting your text...'; meta.textContent = '';
       try {
         const freezeRaw = document.getElementById('freezeWords').value || '';
         const res = await fetch('/api/paraphrase', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            text,
-            mode: currentMode,
-            synonym_level: document.getElementById('synLevel').value,
+            text, mode: currentMode, synonym_level: document.getElementById('synLevel').value,
             freeze_words: freezeRaw.split(',').map(s => s.trim()).filter(Boolean),
             custom_style: document.getElementById('styleSample').value || '',
             subject: document.getElementById('subjectSelect').value || 'General',
@@ -757,12 +807,8 @@ UI_HTML = """<!DOCTYPE html>
         if (!res.ok) throw new Error(data.detail || 'Error');
         out.textContent = data.paraphrased_text;
         meta.textContent = `${data.provider} • Changed ${data.change_percent}%`;
-      } catch (e) {
-        out.textContent = 'Error: ' + e.message;
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Paraphrase';
-      }
+      } catch (e) { out.textContent = 'Error: ' + e.message; }
+      finally { btn.disabled = false; btn.textContent = 'Paraphrase'; }
     }
 
     async function runGrammar() {
@@ -772,50 +818,34 @@ UI_HTML = """<!DOCTYPE html>
       const list = document.getElementById('issuesList');
       const btn = document.getElementById('grammarBtn');
       if (!text) return alert('Please paste some text first.');
-
-      btn.disabled = true;
-      btn.textContent = 'Checking...';
-      out.textContent = 'Checking grammar and punctuation...';
-      meta.textContent = '';
-      list.textContent = 'Analyzing...';
-
+      btn.disabled = true; btn.textContent = 'Checking...'; out.textContent = 'Checking grammar...'; meta.textContent = ''; list.textContent = 'Analyzing...';
       try {
         const res = await fetch('/api/grammar', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            style: document.getElementById('grammarStyle').value
-          })
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, style: document.getElementById('grammarStyle').value })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Error');
         out.textContent = data.corrected_text;
         const count = (data.issues || []).length;
         meta.textContent = `${data.provider} • ${count} fix${count === 1 ? '' : 'es'}`;
-
         if (count === 0) {
-          list.innerHTML = '<div class="p-2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">No major issues found! Your text looks clean.</div>';
+          list.innerHTML = '<div class="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">No major issues found! Your text looks clean.</div>';
         } else {
           list.innerHTML = data.issues.map(item => `
-            <div class="p-2.5 rounded-lg bg-white border border-slate-200">
-              <div class="flex items-center gap-2 mb-1">
-                <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold text-[10px]">${item.type || 'Fix'}</span>
-                <span class="line-through text-rose-600">${item.original || ''}</span>
+            <div class="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+              <div class="flex flex-wrap items-center gap-1.5 mb-1">
+                <span class="px-1.5 py-0.5 rounded bg-blue-100 dark:bg-blue-900/50 text-blue-800 dark:text-blue-200 font-semibold text-[10px]">${item.type || 'Fix'}</span>
+                <span class="line-through text-rose-600 dark:text-rose-400">${item.original || ''}</span>
                 <span class="text-slate-400">→</span>
-                <span class="font-semibold text-emerald-700">${item.fix || ''}</span>
+                <span class="font-semibold text-emerald-700 dark:text-emerald-400">${item.fix || ''}</span>
               </div>
-              <div class="text-slate-500 text-[11px]">${item.reason || ''}</div>
+              <div class="text-slate-500 dark:text-slate-400 text-[11px]">${item.reason || ''}</div>
             </div>
           `).join('');
         }
-      } catch (e) {
-        out.textContent = 'Error: ' + e.message;
-        list.textContent = '';
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Check Grammar';
-      }
+      } catch (e) { out.textContent = 'Error: ' + e.message; list.textContent = ''; }
+      finally { btn.disabled = false; btn.textContent = 'Check Grammar'; }
     }
 
     async function runDetect() {
@@ -830,61 +860,34 @@ UI_HTML = """<!DOCTYPE html>
       const tipsBox = document.getElementById('tipsBox');
       const tipsList = document.getElementById('tipsList');
       const metaEl = document.getElementById('detectMeta');
-
       if (!text) return alert('Please paste some text first.');
-
-      btn.disabled = true;
-      btn.textContent = 'Scanning...';
-      verdictEl.textContent = 'Analyzing patterns...';
-      scoreEl.textContent = '--%';
-      flaggedEl.textContent = 'Scanning sentences...';
-
+      btn.disabled = true; btn.textContent = 'Scanning...'; verdictEl.textContent = 'Analyzing patterns...'; scoreEl.textContent = '--%'; flaggedEl.textContent = 'Scanning...';
       try {
         const res = await fetch('/api/detect', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Error');
-
         const s = data.ai_score;
         scoreEl.textContent = s + '%';
         verdictEl.textContent = data.verdict;
         barEl.style.width = s + '%';
-        barEl.className = 'h-full transition-all duration-500 ' + (
-          s < 35 ? 'bg-emerald-500' : s < 65 ? 'bg-amber-500' : 'bg-rose-500'
-        );
+        barEl.className = 'h-full transition-all duration-500 ' + (s < 35 ? 'bg-emerald-500' : s < 65 ? 'bg-amber-500' : 'bg-rose-500');
         summaryEl.textContent = data.summary || '';
         statsEl.innerHTML = `<span>Avg sentence length: <b>${data.avg_sentence_len}</b> words</span><span>Burstiness (SD): <b>${data.burstiness_std}</b></span>`;
         metaEl.textContent = data.provider;
-
         const flagged = data.flagged_sentences || [];
-        if (flagged.length === 0) {
-          flaggedEl.innerHTML = '<div class="p-2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">No strongly AI-like sentences flagged.</div>';
-        } else {
-          flaggedEl.innerHTML = flagged.map(f => `
-            <div class="p-2.5 rounded-lg bg-rose-50 border border-rose-200">
-              <div class="text-slate-800 italic mb-1">"${f.sentence || ''}"</div>
-              <div class="text-[11px] text-rose-700">${f.reason || ''}</div>
-            </div>
-          `).join('');
-        }
-
+        flaggedEl.innerHTML = flagged.length === 0
+          ? '<div class="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">No strongly AI-like sentences flagged.</div>'
+          : flagged.map(f => `<div class="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800"><div class="italic mb-1">"${f.sentence || ''}"</div><div class="text-[11px] text-rose-700 dark:text-rose-300">${f.reason || ''}</div></div>`).join('');
         const tips = data.tips || [];
         if (tips.length > 0) {
           tipsBox.classList.remove('hidden');
           tipsList.innerHTML = tips.map(t => `<li>${t}</li>`).join('');
-        } else {
-          tipsBox.classList.add('hidden');
-        }
-      } catch (e) {
-        verdictEl.textContent = 'Error: ' + e.message;
-        flaggedEl.textContent = '';
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Scan Text';
-      }
+        } else { tipsBox.classList.add('hidden'); }
+      } catch (e) { verdictEl.textContent = 'Error: ' + e.message; flaggedEl.textContent = ''; }
+      finally { btn.disabled = false; btn.textContent = 'Scan Text'; }
     }
 
     async function runCite() {
@@ -897,58 +900,32 @@ UI_HTML = """<!DOCTYPE html>
       const noteEl = document.getElementById('citeNote');
       const allEl = document.getElementById('citeAllList');
       const metaEl = document.getElementById('citeMeta');
-
       if (!source_text) return alert('Please paste a DOI, URL, or paper details first.');
-
-      btn.disabled = true;
-      btn.textContent = 'Formatting...';
-      selectedEl.textContent = 'Generating citations...';
-      selectedLabel.textContent = style;
-      inTextEl.textContent = '...';
-      noteEl.classList.add('hidden');
-      allEl.textContent = 'Working...';
-
+      btn.disabled = true; btn.textContent = 'Formatting...'; selectedEl.textContent = 'Generating citations...'; selectedLabel.textContent = style; inTextEl.textContent = '...'; noteEl.classList.add('hidden'); allEl.textContent = 'Working...';
       try {
         const res = await fetch('/api/cite', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ source_text, style })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Error');
-
-        selectedEl.textContent = data.selected_reference || '';
+        selectedEl.innerHTML = formatMarkdownItalics(data.selected_reference || '');
         inTextEl.textContent = data.in_text || '--';
         metaEl.textContent = data.provider;
-
-        if (data.note) {
-          noteEl.textContent = 'Note: ' + data.note;
-          noteEl.classList.remove('hidden');
-        }
-
-        const formats = data.all_formats || {};
-        const entries = Object.entries(formats);
-        if (entries.length === 0) {
-          allEl.textContent = 'No extra formats returned.';
-        } else {
-          allEl.innerHTML = entries.map(([k, v]) => `
-            <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
-              <div class="flex items-center justify-between mb-1">
-                <span class="font-semibold text-slate-700">${k}</span>
-                <button onclick="navigator.clipboard.writeText(this.parentElement.nextElementSibling.innerText)"
-                  class="text-[10px] px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-600 hover:bg-slate-100">Copy</button>
-              </div>
-              <div class="text-slate-700 whitespace-pre-wrap font-mono text-[11px]">${v}</div>
+        if (data.note) { noteEl.textContent = 'Note: ' + data.note; noteEl.classList.remove('hidden'); }
+        const entries = Object.entries(data.all_formats || {});
+        allEl.innerHTML = entries.length === 0 ? 'No extra formats returned.' : entries.map(([k, v]) => `
+          <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-semibold text-purple-700 dark:text-purple-300">${k}</span>
+              <button onclick="navigator.clipboard.writeText(this.parentElement.nextElementSibling.innerText); const o=this.textContent; this.textContent='Copied ✓'; setTimeout(()=>this.textContent=o,1200)"
+                class="text-[10px] px-2 py-0.5 rounded bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-200">Copy</button>
             </div>
-          `).join('');
-        }
-      } catch (e) {
-        selectedEl.textContent = 'Error: ' + e.message;
-        allEl.textContent = '';
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Generate Citation';
-      }
+            <div class="text-slate-700 dark:text-slate-200 whitespace-pre-wrap text-[12px] leading-relaxed">${formatMarkdownItalics(v)}</div>
+          </div>
+        `).join('');
+      } catch (e) { selectedEl.textContent = 'Error: ' + e.message; allEl.textContent = ''; }
+      finally { btn.disabled = false; btn.textContent = 'Generate Citation'; }
     }
   </script>
 </body>
