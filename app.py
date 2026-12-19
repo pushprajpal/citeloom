@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.0.0")
+app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,6 +18,7 @@ app.add_middleware(
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+WORKING_PROVIDER = None  # Cache fastest working model
 
 
 class ParaphraseRequest(BaseModel):
@@ -26,9 +27,18 @@ class ParaphraseRequest(BaseModel):
     synonym_level: str = "medium"
     freeze_words: List[str] = []
     custom_style: Optional[str] = ""
+    subject: Optional[str] = "General"
+    hindi_to_english: bool = False
 
 
-def build_system_prompt(mode: str, synonym_level: str, freeze_words: List[str], custom_style: str) -> str:
+def build_system_prompt(
+    mode: str,
+    synonym_level: str,
+    freeze_words: List[str],
+    custom_style: str,
+    subject: str,
+    hindi_to_english: bool,
+) -> str:
     mode_guides = {
         "standard": "Rewrite clearly while keeping the original meaning and balanced academic tone.",
         "fluency": "Improve grammar, flow, and readability with minimal structural disruption.",
@@ -36,7 +46,11 @@ def build_system_prompt(mode: str, synonym_level: str, freeze_words: List[str], 
         "formal": "Use formal, objective, professional language without contractions.",
         "humanize": "Vary sentence length naturally (high burstiness), avoid robotic AI clichés, and sound like a thoughtful human researcher.",
         "shorten": "Make the text more concise while preserving every key fact, number, and citation.",
-        "my_style": "Closely match the sentence rhythm, vocabulary level, and phrasing habits of the user's writing sample.",
+        "my_style": (
+            "Rewrite the input text STRICTLY in the user's personal writing style from their Style DNA sample. "
+            "You MUST rephrase sentences—do NOT return the original text unchanged. "
+            "Match their sentence length, simplicity, and natural phrasing habits while fixing basic grammar so it stays readable."
+        ),
     }
     syn_map = {
         "low": "Keep vocabulary changes light and conservative.",
@@ -50,22 +64,26 @@ def build_system_prompt(mode: str, synonym_level: str, freeze_words: List[str], 
         "Preserve all citations (e.g., [1], [60, 64–66], (Smith et al., 2024)), numbers, units, and chemical/technical terms accurately.",
         "Return ONLY the rewritten text. Do not add introductions, explanations, or quotation marks.",
     ]
+    if hindi_to_english:
+        rules.append(
+            "IMPORTANT: The input may be in Hindi or Hinglish. First understand its exact meaning, then write the output in simple, short, natural English sentences suitable for academic writing."
+        )
+    if subject and subject != "General":
+        rules.append(f"Subject context: {subject}. Keep terminology strictly appropriate for {subject} without mixing unrelated fields.")
     if freeze_words:
         rules.append(f"DO NOT change or synonymize these exact terms: {', '.join(freeze_words)}.")
     if custom_style and custom_style.strip():
-        rules.append(f"Match the writing style of this sample from the user:\n\"\"\"{custom_style.strip()}\"\"\"")
+        rules.append(
+            f"User's Style DNA sample for {subject} (mirror this tone, simplicity, and rhythm, NOT its topic):\n\"\"\"{custom_style.strip()}\"\"\""
+        )
     return "\n".join(rules)
-
-
-WORKING_PROVIDER = None  # Fastest working model ko yaad rakhne ke liye cache
 
 
 async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float) -> tuple[str, str]:
     global WORKING_PROVIDER
     errors = []
-    # 12 sec timeout taaki koi slow model 30 sec tak atka na rahe
     async with httpx.AsyncClient(timeout=12.0) as client:
-        # 1. Pehle cached fastest model try karein (seedha 2-3 sec response)
+        # 1. Try cached fastest model first
         if WORKING_PROVIDER:
             kind, model = WORKING_PROVIDER
             try:
@@ -100,7 +118,7 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
             except Exception:
                 WORKING_PROVIDER = None
 
-        # 2. Gemini: fastest lite/flash models ko priority dein
+        # 2. Gemini: prioritize fastest flash-lite/flash models
         if GEMINI_API_KEY:
             try:
                 list_r = await client.get(
@@ -133,7 +151,7 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
             except Exception as e:
                 errors.append(f"Gemini err: {str(e)[:60]}")
 
-        # 3. Groq backup (auto-discover)
+        # 3. Groq backup
         if GROQ_API_KEY:
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
             try:
@@ -171,8 +189,17 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
 async def api_paraphrase(req: ParaphraseRequest):
     if len(req.text.strip().split()) < 3:
         raise HTTPException(status_code=400, detail="Please enter at least 3 words.")
-    temp = {"low": 0.35, "medium": 0.65, "high": 0.85}.get(req.synonym_level, 0.65)
-    sys_prompt = build_system_prompt(req.mode, req.synonym_level, req.freeze_words, req.custom_style or "")
+    base_temp = {"low": 0.45, "medium": 0.72, "high": 0.88}.get(req.synonym_level, 0.72)
+    temp = max(base_temp, 0.78) if req.mode == "my_style" else base_temp
+
+    sys_prompt = build_system_prompt(
+        req.mode,
+        req.synonym_level,
+        req.freeze_words,
+        req.custom_style or "",
+        req.subject or "General",
+        req.hindi_to_english,
+    )
     out_text, provider = await call_free_llm(sys_prompt, req.text.strip(), temp)
 
     orig_words = set(re.findall(r"[a-z0-9]+", req.text.lower()))
@@ -190,6 +217,7 @@ async def api_paraphrase(req: ParaphraseRequest):
 async def api_status():
     return {
         "status": "ok",
+        "version": "1.1.0",
         "gemini_ready": bool(GEMINI_API_KEY),
         "groq_ready": bool(GROQ_API_KEY),
     }
@@ -214,7 +242,7 @@ UI_HTML = """<!DOCTYPE html>
       <div class="w-8 h-8 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center">C</div>
       <div>
         <span class="font-bold text-lg text-slate-900">Cite<span class="text-emerald-600">loom</span></span>
-        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.0</span>
+        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.1</span>
       </div>
     </div>
     <span id="statusBadge" class="text-xs px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">Checking engine...</span>
@@ -237,13 +265,26 @@ UI_HTML = """<!DOCTYPE html>
         </select>
       </div>
 
+      <!-- Subject-wise Style DNA Box (saved in browser localStorage) -->
       <div id="styleBox" class="hidden p-3 bg-indigo-50 border-b border-indigo-100 space-y-2 text-xs">
-        <div class="font-semibold text-indigo-800">Paste 1–2 of your own English sentences (Style DNA):</div>
-        <textarea id="styleSample" rows="2" placeholder="Example: We used the microbial fuel cell for wastewater treatment and electricity generation..."
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <span class="font-semibold text-indigo-900">Subject Profile:</span>
+            <select id="subjectSelect" onchange="loadSubjectSample()" class="border border-indigo-200 rounded px-2 py-0.5 bg-white text-indigo-900 font-medium"></select>
+            <button onclick="addNewSubject()" class="px-2 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100">+ New</button>
+          </div>
+          <span id="saveNote" class="text-[11px] text-emerald-700 hidden">Saved ✓</span>
+        </div>
+        <textarea id="styleSample" rows="2" oninput="saveSubjectSample()"
+          placeholder="Paste 1–2 of your own English or Hindi/Hinglish sentences for this subject..."
           class="w-full p-2 border border-indigo-200 rounded bg-white"></textarea>
+        <label class="flex items-center gap-1.5 text-indigo-800 cursor-pointer">
+          <input type="checkbox" id="hindiToggle" class="rounded border-indigo-300" />
+          <span>Input is Hindi / Hinglish → Convert to simple, short English</span>
+        </label>
       </div>
 
-      <textarea id="inputText" rows="12" placeholder="Paste your paragraph or academic text here..."
+      <textarea id="inputText" rows="12" placeholder="Paste your paragraph (English, Hindi, or Hinglish) here..."
         class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
 
       <div class="p-3 border-t border-slate-100 flex items-center justify-between gap-2 bg-white">
@@ -273,6 +314,71 @@ UI_HTML = """<!DOCTYPE html>
 
   <script>
     let currentMode = 'standard';
+    const STORAGE_KEY = 'citeloom_style_profiles_v1';
+
+    function getProfiles() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) return JSON.parse(raw);
+      } catch (e) {}
+      return {
+        "General": "",
+        "Chemistry": "",
+        "Biology": "",
+        "Electrical Engineering": ""
+      };
+    }
+
+    function saveProfiles(profiles) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(profiles));
+      } catch (e) {}
+    }
+
+    function initSubjects() {
+      const profiles = getProfiles();
+      const sel = document.getElementById('subjectSelect');
+      const current = sel.value || 'General';
+      sel.innerHTML = '';
+      Object.keys(profiles).forEach(sub => {
+        const opt = document.createElement('option');
+        opt.value = sub;
+        opt.textContent = sub;
+        sel.appendChild(opt);
+      });
+      if (profiles[current] !== undefined) sel.value = current;
+      loadSubjectSample();
+    }
+
+    function loadSubjectSample() {
+      const profiles = getProfiles();
+      const sub = document.getElementById('subjectSelect').value;
+      document.getElementById('styleSample').value = profiles[sub] || '';
+    }
+
+    function saveSubjectSample() {
+      const profiles = getProfiles();
+      const sub = document.getElementById('subjectSelect').value;
+      profiles[sub] = document.getElementById('styleSample').value;
+      saveProfiles(profiles);
+      const note = document.getElementById('saveNote');
+      note.classList.remove('hidden');
+      setTimeout(() => note.classList.add('hidden'), 1200);
+    }
+
+    function addNewSubject() {
+      const name = prompt('Enter new subject name (e.g., Physics, Civil, Law):');
+      if (!name || !name.trim()) return;
+      const clean = name.trim();
+      const profiles = getProfiles();
+      if (profiles[clean] === undefined) {
+        profiles[clean] = '';
+        saveProfiles(profiles);
+      }
+      initSubjects();
+      document.getElementById('subjectSelect').value = clean;
+      loadSubjectSample();
+    }
 
     async function checkStatus() {
       try {
@@ -284,6 +390,8 @@ UI_HTML = """<!DOCTYPE html>
         document.getElementById('statusBadge').textContent = 'Offline';
       }
     }
+
+    initSubjects();
     checkStatus();
 
     function setMode(mode, btn) {
@@ -319,7 +427,9 @@ UI_HTML = """<!DOCTYPE html>
             mode: currentMode,
             synonym_level: document.getElementById('synLevel').value,
             freeze_words: freezeRaw.split(',').map(s => s.trim()).filter(Boolean),
-            custom_style: document.getElementById('styleSample').value || ''
+            custom_style: document.getElementById('styleSample').value || '',
+            subject: document.getElementById('subjectSelect').value || 'General',
+            hindi_to_english: document.getElementById('hindiToggle').checked
           })
         });
         const data = await res.json();
