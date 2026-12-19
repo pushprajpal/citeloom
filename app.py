@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -9,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.4.1")
+app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.5.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -46,6 +47,191 @@ class CitationRequest(BaseModel):
     style: str = "APA 7th"
 
 
+class SimilarityRequest(BaseModel):
+    draft: str
+    source: Optional[str] = ""
+    check_web: bool = True
+
+
+def _normalize_words(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def compute_ngram_overlap(draft: str, source: str, k: int = 5) -> dict:
+    """Fast local k-gram similarity & exact phrase highlighter (Winnowing-style)."""
+    d_tokens = list(re.finditer(r"[A-Za-z0-9]+", draft))
+    d_words = [m.group(0).lower() for m in d_tokens]
+    s_words = _normalize_words(source)
+
+    if len(d_words) < k or len(s_words) < k:
+        return {
+            "similarity_percent": 0.0,
+            "matched_words": 0,
+            "total_words": len(d_words),
+            "matched_phrases": [],
+            "highlighted_indices": [],
+        }
+
+    # Build hash set of source k-grams for fast lookup
+    s_grams = set()
+    for i in range(len(s_words) - k + 1):
+        gram = " ".join(s_words[i : i + k])
+        s_grams.add(hashlib.blake2b(gram.encode(), digest_size=8).digest())
+
+    matched_word_idx = set()
+    raw_spans = []
+    for i in range(len(d_words) - k + 1):
+        gram = " ".join(d_words[i : i + k])
+        h = hashlib.blake2b(gram.encode(), digest_size=8).digest()
+        if h in s_grams:
+            for j in range(i, i + k):
+                matched_word_idx.add(j)
+            raw_spans.append((i, i + k))
+
+    # Merge contiguous spans
+    merged = []
+    for start, end in raw_spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+
+    phrases = []
+    char_spans = []
+    for s_idx, e_idx in merged:
+        c_start = d_tokens[s_idx].start()
+        c_end = d_tokens[e_idx - 1].end()
+        char_spans.append([c_start, c_end])
+        phrases.append({
+            "phrase": draft[c_start:c_end],
+            "words": e_idx - s_idx,
+        })
+
+    sim_pct = round((len(matched_word_idx) / max(1, len(d_words))) * 100, 1)
+    return {
+        "similarity_percent": sim_pct,
+        "matched_words": len(matched_word_idx),
+        "total_words": len(d_words),
+        "matched_phrases": sorted(phrases, key=lambda x: x["words"], reverse=True)[:15],
+        "char_spans": char_spans,
+    }
+
+
+def extract_query_sentences(text: str, max_queries: int = 3) -> List[str]:
+    """Pick the most informative sentences to query against OpenAlex & Crossref."""
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if len(s.split()) >= 7]
+    if not sents:
+        return [text.strip()[:180]] if len(text.split()) >= 4 else []
+    # Prefer sentences with numbers, technical words, or moderate length
+    def score(s: str) -> int:
+        words = s.split()
+        bonus = 3 if re.search(r"\d", s) else 0
+        long_words = sum(1 for w in words if len(w) >= 8)
+        return bonus + long_words + min(len(words), 25)
+    ranked = sorted(sents, key=score, reverse=True)
+    return [q[:220] for q in ranked[:max_queries]]
+
+
+def reconstruct_openalex_abstract(inv_idx: dict) -> str:
+    if not isinstance(inv_idx, dict):
+        return ""
+    pos_map = {}
+    for word, positions in inv_idx.items():
+        if isinstance(positions, list):
+            for p in positions:
+                pos_map[p] = word
+    return " ".join(pos_map[k] for k in sorted(pos_map.keys()))
+
+
+async def search_academic_corpus(draft: str) -> List[dict]:
+    """Search OpenAlex & Crossref (free, no API key required) for matching published works."""
+    queries = extract_query_sentences(draft, max_queries=2)
+    if not queries:
+        return []
+
+    seen_titles = set()
+    matches = []
+
+    async with httpx.AsyncClient(
+        timeout=10.0,
+        headers={"User-Agent": "Citeloom/1.5 (mailto:contact@citeloom.pushparajpal.in)"},
+    ) as client:
+        for q in queries:
+            # 1. OpenAlex search
+            try:
+                oa_r = await client.get(
+                    "https://api.openalex.org/works",
+                    params={"search": q, "per-page": 4},
+                )
+                if oa_r.status_code == 200:
+                    for item in oa_r.json().get("results", []):
+                        title = (item.get("title") or "").strip()
+                        if not title or title.lower() in seen_titles:
+                            continue
+                        seen_titles.add(title.lower())
+                        abstract = reconstruct_openalex_abstract(item.get("abstract_inverted_index") or {})
+                        combined = f"{title}. {abstract}"
+                        ov = compute_ngram_overlap(draft, combined, k=4)
+                        if ov["similarity_percent"] >= 3.0 or ov["matched_words"] >= 6:
+                            auths = [
+                                a.get("author", {}).get("display_name", "")
+                                for a in item.get("authorships", [])[:3]
+                            ]
+                            matches.append({
+                                "source": "OpenAlex",
+                                "title": title,
+                                "authors": ", ".join([a for a in auths if a]) or "Unknown",
+                                "year": item.get("publication_year") or "",
+                                "url": item.get("doi") or item.get("id") or "",
+                                "similarity_percent": ov["similarity_percent"],
+                                "matched_words": ov["matched_words"],
+                            })
+            except Exception:
+                pass
+
+            # 2. Crossref search (fast backup)
+            try:
+                cr_r = await client.get(
+                    "https://api.crossref.org/works",
+                    params={"query": q, "rows": 3},
+                )
+                if cr_r.status_code == 200:
+                    for item in cr_r.json().get("message", {}).get("items", []):
+                        title_list = item.get("title") or []
+                        title = (title_list[0] if title_list else "").strip()
+                        if not title or title.lower() in seen_titles:
+                            continue
+                        seen_titles.add(title.lower())
+                        abstract = re.sub(r"<[^>]+>", "", item.get("abstract") or "")
+                        combined = f"{title}. {abstract}"
+                        ov = compute_ngram_overlap(draft, combined, k=4)
+                        if ov["similarity_percent"] >= 3.0 or ov["matched_words"] >= 6:
+                            auths = []
+                            for a in item.get("author", [])[:3]:
+                                name = f"{a.get('given', '')} {a.get('family', '')}".strip()
+                                if name:
+                                    auths.append(name)
+                            doi = item.get("DOI") or ""
+                            year = ""
+                            dp = item.get("published", {}).get("date-parts", [[]])
+                            if dp and dp[0]:
+                                year = dp[0][0]
+                            matches.append({
+                                "source": "Crossref",
+                                "title": title,
+                                "authors": ", ".join(auths) or "Unknown",
+                                "year": year,
+                                "url": f"https://doi.org/{doi}" if doi else item.get("URL", ""),
+                                "similarity_percent": ov["similarity_percent"],
+                                "matched_words": ov["matched_words"],
+                            })
+            except Exception:
+                pass
+
+    matches.sort(key=lambda x: x["similarity_percent"], reverse=True)
+    return matches[:6]
+
+
 def build_system_prompt(
     mode: str,
     synonym_level: str,
@@ -75,7 +261,7 @@ def build_system_prompt(
     rules = [
         "You are Citeloom, an expert academic paraphrasing assistant for university students and professors.",
         mode_guides.get(mode, mode_guides["standard"]),
-        syn_map.get(synonym_level, syn_map["medium"]),
+        syn_map.get(syn_map.get(synonym_level, "medium"), syn_map["medium"]) if False else syn_map.get(synonym_level, syn_map["medium"]),
         "Always use proper English capitalization and punctuation (capitalize the first word of every sentence, even if the user's style sample is lowercase).",
         "Preserve all citations (e.g., [1], [60, 64–66], (Smith et al., 2024)), numbers, units, and chemical/technical terms accurately.",
         "Return ONLY the rewritten text. Do not add introductions, explanations, or quotation marks.",
@@ -354,11 +540,41 @@ async def api_cite(req: CitationRequest):
     }
 
 
+@app.post("/api/similarity")
+async def api_similarity(req: SimilarityRequest):
+    draft = req.draft.strip()
+    if len(draft.split()) < 10:
+        raise HTTPException(status_code=400, detail="Please enter at least 10 words in your draft.")
+
+    source = (req.source or "").strip()
+    local_result = None
+    if len(source.split()) >= 5:
+        local_result = compute_ngram_overlap(draft, source, k=5)
+
+    academic_matches = []
+    if req.check_web:
+        academic_matches = await search_academic_corpus(draft)
+
+    top_web_sim = academic_matches[0]["similarity_percent"] if academic_matches else 0.0
+    overall_sim = local_result["similarity_percent"] if local_result else top_web_sim
+
+    return {
+        "overall_similarity": overall_sim,
+        "local_comparison": local_result,
+        "academic_matches": academic_matches,
+        "verdict": (
+            "Low Similarity" if overall_sim < 15 else
+            "Moderate Similarity" if overall_sim < 30 else
+            "High Similarity"
+        ),
+    }
+
+
 @app.get("/api/status")
 async def api_status():
     return {
         "status": "ok",
-        "version": "1.4.1",
+        "version": "1.5.0",
         "gemini_ready": bool(GEMINI_API_KEY),
         "groq_ready": bool(GROQ_API_KEY),
     }
@@ -392,7 +608,7 @@ UI_HTML = """<!DOCTYPE html>
         <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white font-bold flex items-center justify-center shadow-sm">C</div>
         <div class="leading-tight">
           <span class="font-bold text-lg tracking-tight text-slate-900 dark:text-white">Cite<span class="text-emerald-600 dark:text-emerald-400">loom</span></span>
-          <span class="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hidden sm:inline">v1.4.1</span>
+          <span class="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hidden sm:inline">v1.5</span>
         </div>
       </div>
 
@@ -423,6 +639,10 @@ UI_HTML = """<!DOCTYPE html>
         <button id="tabCite" onclick="switchTool('cite')"
           class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-purple-50 dark:hover:bg-slate-700 whitespace-nowrap transition">
           <span>📚</span><span>Citations</span>
+        </button>
+        <button id="tabSim" onclick="switchTool('sim')"
+          class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-rose-50 dark:hover:bg-slate-700 whitespace-nowrap transition">
+          <span>🛡️</span><span>Similarity</span>
         </button>
       </nav>
     </div>
@@ -655,6 +875,73 @@ UI_HTML = """<!DOCTYPE html>
     </section>
   </main>
 
+  <!-- TOOL 5: SIMILARITY & ORIGINALITY SUITE (ROSE) -->
+  <main id="toolSim" class="hidden flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-rose-50/60 dark:bg-rose-950/20 flex items-center justify-between text-xs">
+        <span class="font-semibold text-rose-900 dark:text-rose-200">Your Draft</span>
+        <label class="flex items-center gap-1.5 text-rose-800 dark:text-rose-300 cursor-pointer">
+          <input type="checkbox" id="simCheckWeb" checked class="rounded border-rose-300" />
+          <span>Search OpenAlex + Crossref</span>
+        </label>
+      </div>
+      <textarea id="simDraft" rows="8" oninput="updateStats('simDraft', 'simStatsInput')"
+        placeholder="Paste your draft paragraph or abstract to check similarity..."
+        class="w-full p-4 text-sm leading-relaxed resize-none bg-transparent focus:outline-none placeholder:text-slate-400 border-b border-slate-100 dark:border-slate-800"></textarea>
+
+      <div class="px-4 py-1.5 text-[11px] text-slate-400 bg-slate-50/50 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-800 flex justify-between">
+        <span id="simStatsInput">0 words • 0 min read</span>
+        <span class="text-rose-600/80 dark:text-rose-400/80">Optional: Compare with source below</span>
+      </div>
+
+      <textarea id="simSource" rows="5"
+        placeholder="(Optional) Paste a reference paper / source text here for exact word-for-word highlighting..."
+        class="w-full p-4 text-xs leading-relaxed resize-none bg-slate-50/40 dark:bg-slate-950/30 focus:outline-none placeholder:text-slate-400"></textarea>
+
+      <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900">
+        <button onclick="sendToParaphraser()"
+          class="px-3.5 py-2 rounded-xl border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition">
+          ✍️ Fix in Paraphraser
+        </button>
+        <button onclick="runSimilarity()" id="simBtn"
+          class="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold shadow-sm transition">
+          Check Similarity
+        </button>
+      </div>
+    </section>
+
+    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-rose-50/60 dark:bg-rose-950/20 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-rose-900 dark:text-rose-200">🛡️ Originality Report</h2>
+        <span id="simMeta" class="text-[11px] text-slate-500 dark:text-slate-400"></span>
+      </div>
+      <div class="p-4 space-y-4 flex-1 overflow-y-auto">
+        <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+          <div class="flex items-end justify-between mb-2">
+            <div>
+              <div class="text-[10px] text-slate-500 dark:text-slate-400 uppercase tracking-wide font-semibold">Similarity Index</div>
+              <div id="simVerdict" class="text-sm font-semibold text-slate-700 dark:text-slate-200 mt-0.5">Waiting for check...</div>
+            </div>
+            <div id="simScore" class="text-3xl font-bold text-slate-800 dark:text-white">--%</div>
+          </div>
+          <div class="w-full h-2.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+            <div id="simBar" class="h-full bg-emerald-500 transition-all duration-500" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div id="simHighlightBox" class="hidden">
+          <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Highlighted Draft (vs. Pasted Source)</h3>
+          <div id="simHighlighted" class="p-3 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs leading-relaxed whitespace-pre-wrap"></div>
+        </div>
+
+        <div>
+          <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">Matched Academic Papers (OpenAlex + Crossref)</h3>
+          <div id="simAcademicList" class="space-y-2 text-xs text-slate-600 dark:text-slate-300">No check run yet.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
   <script>
     let currentMode = 'standard';
     const STORAGE_KEY = 'citeloom_style_profiles_v1';
@@ -687,10 +974,7 @@ UI_HTML = """<!DOCTYPE html>
     }
 
     function formatMarkdownItalics(str) {
-      const safe = String(str || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+      const safe = String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       return safe
         .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')
         .replace(/\\*([^*]+)\\*/g, '<em>$1</em>');
@@ -702,6 +986,7 @@ UI_HTML = """<!DOCTYPE html>
         grammar: ['toolGrammar', 'tabGrammar', 'bg-blue-600'],
         detect: ['toolDetect', 'tabDetect', 'bg-amber-500'],
         cite: ['toolCite', 'tabCite', 'bg-purple-600'],
+        sim: ['toolSim', 'tabSim', 'bg-rose-600'],
       };
       Object.entries(tabs).forEach(([key, [mainId, tabId, activeColor]]) => {
         const active = key === tool;
@@ -710,6 +995,14 @@ UI_HTML = """<!DOCTYPE html>
           ? `flex items-center gap-1.5 px-3.5 py-2 rounded-xl ${activeColor} text-white shadow-sm whitespace-nowrap transition`
           : 'flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 whitespace-nowrap transition';
       });
+    }
+
+    function sendToParaphraser() {
+      const draft = document.getElementById('simDraft').value.trim();
+      if (!draft) return alert('Paste your draft first.');
+      document.getElementById('inputText').value = draft;
+      updateStats('inputText', 'paraStats');
+      switchTool('paraphrase');
     }
 
     function getProfiles() {
@@ -926,6 +1219,88 @@ UI_HTML = """<!DOCTYPE html>
         `).join('');
       } catch (e) { selectedEl.textContent = 'Error: ' + e.message; allEl.textContent = ''; }
       finally { btn.disabled = false; btn.textContent = 'Generate Citation'; }
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function renderHighlightedDraft(draft, spans) {
+      if (!spans || spans.length === 0) return escapeHtml(draft);
+      let out = '';
+      let pos = 0;
+      for (const [start, end] of spans) {
+        out += escapeHtml(draft.slice(pos, start));
+        out += `<mark class="bg-rose-200 dark:bg-rose-900/70 text-rose-950 dark:text-rose-100 px-0.5 rounded">${escapeHtml(draft.slice(start, end))}</mark>`;
+        pos = end;
+      }
+      out += escapeHtml(draft.slice(pos));
+      return out;
+    }
+
+    async function runSimilarity() {
+      const draft = document.getElementById('simDraft').value.trim();
+      const source = document.getElementById('simSource').value.trim();
+      const check_web = document.getElementById('simCheckWeb').checked;
+      const btn = document.getElementById('simBtn');
+      const scoreEl = document.getElementById('simScore');
+      const verdictEl = document.getElementById('simVerdict');
+      const barEl = document.getElementById('simBar');
+      const hlBox = document.getElementById('simHighlightBox');
+      const hlEl = document.getElementById('simHighlighted');
+      const acadEl = document.getElementById('simAcademicList');
+      const metaEl = document.getElementById('simMeta');
+
+      if (!draft) return alert('Please paste your draft first.');
+      btn.disabled = true; btn.textContent = 'Checking...';
+      verdictEl.textContent = 'Scanning academic sources & overlap...';
+      scoreEl.textContent = '--%';
+      acadEl.textContent = 'Searching OpenAlex & Crossref...';
+
+      try {
+        const res = await fetch('/api/similarity', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ draft, source, check_web })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Error');
+
+        const s = data.overall_similarity || 0;
+        scoreEl.textContent = s + '%';
+        verdictEl.textContent = data.verdict;
+        barEl.style.width = Math.min(100, s) + '%';
+        barEl.className = 'h-full transition-all duration-500 ' + (s < 15 ? 'bg-emerald-500' : s < 30 ? 'bg-amber-500' : 'bg-rose-500');
+        metaEl.textContent = data.local_comparison ? `Local: ${data.local_comparison.matched_words}/${data.local_comparison.total_words} words` : 'Academic Corpus Scan';
+
+        if (data.local_comparison) {
+          hlBox.classList.remove('hidden');
+          hlEl.innerHTML = renderHighlightedDraft(draft, data.local_comparison.char_spans || []);
+        } else {
+          hlBox.classList.add('hidden');
+        }
+
+        const matches = data.academic_matches || [];
+        if (!check_web) {
+          acadEl.innerHTML = '<div class="text-slate-400">Online corpus search was turned off.</div>';
+        } else if (matches.length === 0) {
+          acadEl.innerHTML = '<div class="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">No strong phrase matches found in OpenAlex or Crossref.</div>';
+        } else {
+          acadEl.innerHTML = matches.map(m => `
+            <div class="p-2.5 rounded-xl bg-rose-50/60 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900">
+              <div class="flex items-start justify-between gap-2 mb-1">
+                <a href="${m.url || '#'}" target="_blank" rel="noopener" class="font-semibold text-rose-800 dark:text-rose-200 hover:underline leading-snug">${escapeHtml(m.title)}</a>
+                <span class="shrink-0 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">${m.similarity_percent}%</span>
+              </div>
+              <div class="text-[11px] text-slate-500 dark:text-slate-400">${escapeHtml(m.authors)} ${m.year ? '(' + m.year + ')' : ''} • ${m.source}</div>
+            </div>
+          `).join('');
+        }
+      } catch (e) {
+        verdictEl.textContent = 'Error: ' + e.message;
+        acadEl.textContent = '';
+      } finally {
+        btn.disabled = false; btn.textContent = 'Check Similarity';
+      }
     }
   </script>
 </body>
