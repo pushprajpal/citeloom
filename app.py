@@ -57,10 +57,50 @@ def build_system_prompt(mode: str, synonym_level: str, freeze_words: List[str], 
     return "\n".join(rules)
 
 
+WORKING_PROVIDER = None  # Fastest working model ko yaad rakhne ke liye cache
+
+
 async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float) -> tuple[str, str]:
+    global WORKING_PROVIDER
     errors = []
-    async with httpx.AsyncClient(timeout=40.0) as client:
-        # 1. Gemini (Auto-discovers active models on your key)
+    # 12 sec timeout taaki koi slow model 30 sec tak atka na rahe
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        # 1. Pehle cached fastest model try karein (seedha 2-3 sec response)
+        if WORKING_PROVIDER:
+            kind, model = WORKING_PROVIDER
+            try:
+                if kind == "gemini" and GEMINI_API_KEY:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+                    payload = {
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"parts": [{"text": user_prompt}]}],
+                        "generationConfig": {"temperature": temperature, "topP": 0.92},
+                    }
+                    r = await client.post(url, json=payload)
+                    if r.status_code == 200:
+                        text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                        if text:
+                            return text, f"Gemini ({model})"
+                elif kind == "groq" and GROQ_API_KEY:
+                    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+                    payload = {
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": temperature,
+                        "top_p": 0.92,
+                    }
+                    r = await client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload)
+                    if r.status_code == 200:
+                        text = r.json()["choices"][0]["message"]["content"].strip()
+                        if text:
+                            return text, f"Groq ({model})"
+            except Exception:
+                WORKING_PROVIDER = None
+
+        # 2. Gemini: fastest lite/flash models ko priority dein
         if GEMINI_API_KEY:
             try:
                 list_r = await client.get(
@@ -72,12 +112,11 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
                         methods = m.get("supportedGenerationMethods", [])
                         name = m.get("name", "").replace("models/", "")
                         if "generateContent" in methods and "gemini" in name:
-                            if "flash" in name or "pro" in name:
+                            if "flash-lite" in name:
+                                gemini_models.insert(0, name)
+                            elif "flash" in name:
                                 gemini_models.append(name)
-                else:
-                    errors.append(f"Gemini list {list_r.status_code}")
-
-                for g_model in gemini_models[:5]:
+                for g_model in gemini_models[:4]:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent?key={GEMINI_API_KEY}"
                     payload = {
                         "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -88,14 +127,13 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
                     if r.status_code == 200:
                         text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                         if text:
+                            WORKING_PROVIDER = ("gemini", g_model)
                             return text, f"Gemini ({g_model})"
                     errors.append(f"Gemini({g_model}) {r.status_code}")
             except Exception as e:
-                errors.append(f"Gemini err: {str(e)[:80]}")
-        else:
-            errors.append("GEMINI_API_KEY missing")
+                errors.append(f"Gemini err: {str(e)[:60]}")
 
-        # 2. Groq (Auto-discovers active models on your key)
+        # 3. Groq backup (auto-discover)
         if GROQ_API_KEY:
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
             try:
@@ -104,12 +142,9 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
                 if list_r.status_code == 200:
                     for m in list_r.json().get("data", []):
                         mid = m.get("id", "")
-                        if any(k in mid for k in ("llama", "qwen", "gemma", "deepseek", "mixtral")) and "guard" not in mid:
+                        if any(k in mid for k in ("llama", "qwen", "gemma", "mixtral")) and "guard" not in mid:
                             groq_models.append(mid)
-                else:
-                    errors.append(f"Groq list {list_r.status_code}")
-
-                for m in groq_models[:5]:
+                for m in groq_models[:4]:
                     payload = {
                         "model": m,
                         "messages": [
@@ -123,12 +158,11 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
                     if r.status_code == 200:
                         text = r.json()["choices"][0]["message"]["content"].strip()
                         if text:
+                            WORKING_PROVIDER = ("groq", m)
                             return text, f"Groq ({m})"
                     errors.append(f"Groq({m}) {r.status_code}")
             except Exception as e:
-                errors.append(f"Groq err: {str(e)[:80]}")
-        else:
-            errors.append("GROQ_API_KEY missing")
+                errors.append(f"Groq err: {str(e)[:60]}")
 
     raise HTTPException(status_code=503, detail=" | ".join(errors) or "No active models found")
 
