@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.3.0")
+app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -39,6 +39,11 @@ class GrammarRequest(BaseModel):
 
 class DetectRequest(BaseModel):
     text: str
+
+
+class CitationRequest(BaseModel):
+    source_text: str
+    style: str = "APA 7th"  # APA 7th | IEEE | MLA 9th | Chicago | BibTeX
 
 
 def build_system_prompt(
@@ -269,7 +274,6 @@ async def api_detect(req: DetectRequest):
     if len(text.split()) < 15:
         raise HTTPException(status_code=400, detail="Please enter at least 15 words for a reliable estimate.")
 
-    # Quick local burstiness heuristic
     sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip().split()) > 2]
     lengths = [len(s.split()) for s in sents] or [len(text.split())]
     avg_len = sum(lengths) / len(lengths)
@@ -314,11 +318,50 @@ async def api_detect(req: DetectRequest):
     }
 
 
+@app.post("/api/cite")
+async def api_cite(req: CitationRequest):
+    src = req.source_text.strip()
+    if len(src) < 5:
+        raise HTTPException(status_code=400, detail="Please enter a DOI, URL, or paper/book details.")
+
+    sys_prompt = (
+        "You are Citeloom Citation Generator, an expert academic librarian.\n"
+        "Using the provided source details (DOI, URL, or raw bibliographic text), generate accurate academic citations.\n"
+        "If any detail (like page numbers or volume) is missing from the input, omit it cleanly rather than inventing fake numbers.\n"
+        f"Prioritize style: {req.style}.\n"
+        "Return ONLY valid JSON with no markdown fences and no extra text using this exact schema:\n"
+        '{"selected_reference": "...", "in_text": "...", "all_formats": {"APA 7th": "...", "IEEE": "...", "MLA 9th": "...", "Chicago": "...", "BibTeX": "..."}, "note": "..."}'
+    )
+
+    raw, provider = await call_free_llm(sys_prompt, f"Style: {req.style}\nSource details:\n{src}", 0.15)
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+
+    try:
+        parsed = json.loads(cleaned)
+        selected = str(parsed.get("selected_reference", "")).strip()
+        in_text = str(parsed.get("in_text", "")).strip()
+        all_formats = parsed.get("all_formats", {}) if isinstance(parsed.get("all_formats"), dict) else {}
+        note = str(parsed.get("note", "")).strip()
+    except Exception:
+        selected = cleaned
+        in_text = ""
+        all_formats = {}
+        note = ""
+
+    return {
+        "selected_reference": selected,
+        "in_text": in_text,
+        "all_formats": all_formats,
+        "note": note,
+        "provider": provider,
+    }
+
+
 @app.get("/api/status")
 async def api_status():
     return {
         "status": "ok",
-        "version": "1.3.0",
+        "version": "1.4.0",
         "gemini_ready": bool(GEMINI_API_KEY),
         "groq_ready": bool(GROQ_API_KEY),
     }
@@ -343,14 +386,15 @@ UI_HTML = """<!DOCTYPE html>
       <div class="w-8 h-8 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center">C</div>
       <div>
         <span class="font-bold text-lg text-slate-900">Cite<span class="text-emerald-600">loom</span></span>
-        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.3</span>
+        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.4</span>
       </div>
     </div>
 
-    <nav class="flex items-center bg-slate-100 p-1 rounded-lg text-xs font-medium">
-      <button id="tabParaphrase" onclick="switchTool('paraphrase')" class="px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm">Paraphraser</button>
-      <button id="tabGrammar" onclick="switchTool('grammar')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900">Grammar Checker</button>
-      <button id="tabDetect" onclick="switchTool('detect')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900">AI Detector</button>
+    <nav class="flex items-center bg-slate-100 p-1 rounded-lg text-xs font-medium overflow-x-auto">
+      <button id="tabParaphrase" onclick="switchTool('paraphrase')" class="px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm whitespace-nowrap">Paraphraser</button>
+      <button id="tabGrammar" onclick="switchTool('grammar')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900 whitespace-nowrap">Grammar Checker</button>
+      <button id="tabDetect" onclick="switchTool('detect')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900 whitespace-nowrap">AI Detector</button>
+      <button id="tabCite" onclick="switchTool('cite')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900 whitespace-nowrap">Citations</button>
     </nav>
 
     <span id="statusBadge" class="text-xs px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 hidden md:inline-block">Checking...</span>
@@ -514,6 +558,65 @@ UI_HTML = """<!DOCTYPE html>
     </section>
   </main>
 
+  <!-- TOOL 4: CITATION GENERATOR -->
+  <main id="toolCite" class="hidden flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-xs">
+        <span class="font-semibold text-slate-700">Source Details</span>
+        <select id="citeStyle" class="border border-slate-200 rounded px-2 py-0.5 bg-white font-medium text-emerald-800">
+          <option value="APA 7th" selected>APA 7th</option>
+          <option value="IEEE">IEEE</option>
+          <option value="MLA 9th">MLA 9th</option>
+          <option value="Chicago">Chicago</option>
+          <option value="BibTeX">BibTeX</option>
+        </select>
+      </div>
+      <textarea id="citeInput" rows="10"
+        placeholder="Paste a paper's details (authors, title, journal, year, volume, pages), DOI, or URL...&#10;&#10;Example:&#10;Logan, B. E., et al. (2006). Microbial fuel cells: Methodology and technology. Environmental Science & Technology, 40(17), 5181-5192. doi:10.1021/es0605016"
+        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
+      <div class="p-3 border-t border-slate-100 flex items-center justify-between bg-white">
+        <span class="text-xs text-slate-400">Always double-check final citations</span>
+        <button onclick="runCite()" id="citeBtn"
+          class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
+          Generate Citation
+        </button>
+      </div>
+    </section>
+
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-slate-800">Formatted Citations</h2>
+        <span id="citeMeta" class="text-xs text-slate-500"></span>
+      </div>
+      <div class="p-4 space-y-4 flex-1 overflow-y-auto">
+        <div class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
+          <div class="flex items-center justify-between mb-1.5">
+            <span id="citeSelectedLabel" class="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">Selected Format</span>
+            <button onclick="navigator.clipboard.writeText(document.getElementById('citeSelected').innerText)"
+              class="text-[11px] px-2 py-0.5 rounded bg-emerald-700 text-white">Copy</button>
+          </div>
+          <div id="citeSelected" class="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">Your formatted citation will appear here.</div>
+        </div>
+
+        <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+          <div>
+            <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-500">In-Text Citation</div>
+            <div id="citeInText" class="text-sm font-medium text-slate-800 mt-0.5">--</div>
+          </div>
+          <button onclick="navigator.clipboard.writeText(document.getElementById('citeInText').innerText)"
+            class="text-[11px] px-2.5 py-1 rounded bg-slate-800 text-white">Copy</button>
+        </div>
+
+        <p id="citeNote" class="text-xs text-amber-700 hidden"></p>
+
+        <div>
+          <h3 class="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-2">All Formats</h3>
+          <div id="citeAllList" class="space-y-2 text-xs">No citation generated yet.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
   <script>
     let currentMode = 'standard';
     const STORAGE_KEY = 'citeloom_style_profiles_v1';
@@ -523,13 +626,14 @@ UI_HTML = """<!DOCTYPE html>
         paraphrase: ['toolParaphrase', 'tabParaphrase'],
         grammar: ['toolGrammar', 'tabGrammar'],
         detect: ['toolDetect', 'tabDetect'],
+        cite: ['toolCite', 'tabCite'],
       };
       Object.entries(tabs).forEach(([key, [mainId, tabId]]) => {
         const active = key === tool;
         document.getElementById(mainId).classList.toggle('hidden', !active);
         document.getElementById(tabId).className = active
-          ? 'px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm'
-          : 'px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900';
+          ? 'px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm whitespace-nowrap'
+          : 'px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900 whitespace-nowrap';
       });
     }
 
@@ -780,6 +884,70 @@ UI_HTML = """<!DOCTYPE html>
       } finally {
         btn.disabled = false;
         btn.textContent = 'Scan Text';
+      }
+    }
+
+    async function runCite() {
+      const source_text = document.getElementById('citeInput').value.trim();
+      const style = document.getElementById('citeStyle').value;
+      const btn = document.getElementById('citeBtn');
+      const selectedEl = document.getElementById('citeSelected');
+      const selectedLabel = document.getElementById('citeSelectedLabel');
+      const inTextEl = document.getElementById('citeInText');
+      const noteEl = document.getElementById('citeNote');
+      const allEl = document.getElementById('citeAllList');
+      const metaEl = document.getElementById('citeMeta');
+
+      if (!source_text) return alert('Please paste a DOI, URL, or paper details first.');
+
+      btn.disabled = true;
+      btn.textContent = 'Formatting...';
+      selectedEl.textContent = 'Generating citations...';
+      selectedLabel.textContent = style;
+      inTextEl.textContent = '...';
+      noteEl.classList.add('hidden');
+      allEl.textContent = 'Working...';
+
+      try {
+        const res = await fetch('/api/cite', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source_text, style })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Error');
+
+        selectedEl.textContent = data.selected_reference || '';
+        inTextEl.textContent = data.in_text || '--';
+        metaEl.textContent = data.provider;
+
+        if (data.note) {
+          noteEl.textContent = 'Note: ' + data.note;
+          noteEl.classList.remove('hidden');
+        }
+
+        const formats = data.all_formats || {};
+        const entries = Object.entries(formats);
+        if (entries.length === 0) {
+          allEl.textContent = 'No extra formats returned.';
+        } else {
+          allEl.innerHTML = entries.map(([k, v]) => `
+            <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+              <div class="flex items-center justify-between mb-1">
+                <span class="font-semibold text-slate-700">${k}</span>
+                <button onclick="navigator.clipboard.writeText(this.parentElement.nextElementSibling.innerText)"
+                  class="text-[10px] px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-600 hover:bg-slate-100">Copy</button>
+              </div>
+              <div class="text-slate-700 whitespace-pre-wrap font-mono text-[11px]">${v}</div>
+            </div>
+          `).join('');
+        }
+      } catch (e) {
+        selectedEl.textContent = 'Error: ' + e.message;
+        allEl.textContent = '';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Generate Citation';
       }
     }
   </script>
