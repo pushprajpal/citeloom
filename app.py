@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.2.0")
+app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.3.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -35,6 +35,10 @@ class ParaphraseRequest(BaseModel):
 class GrammarRequest(BaseModel):
     text: str
     style: str = "academic"  # academic | general | concise
+
+
+class DetectRequest(BaseModel):
+    text: str
 
 
 def build_system_prompt(
@@ -259,11 +263,62 @@ async def api_grammar(req: GrammarRequest):
     }
 
 
+@app.post("/api/detect")
+async def api_detect(req: DetectRequest):
+    text = req.text.strip()
+    if len(text.split()) < 15:
+        raise HTTPException(status_code=400, detail="Please enter at least 15 words for a reliable estimate.")
+
+    # Quick local burstiness heuristic
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip().split()) > 2]
+    lengths = [len(s.split()) for s in sents] or [len(text.split())]
+    avg_len = sum(lengths) / len(lengths)
+    variance = sum((l - avg_len) ** 2 for l in lengths) / max(1, len(lengths))
+    std_dev = round(variance ** 0.5, 1)
+
+    sys_prompt = (
+        "You are Citeloom AI Content Analyzer. Evaluate the likelihood that the given text was AI-generated "
+        "by looking at sentence uniformity (low burstiness), generic AI transitions/clichés, predictable structure, "
+        "and lack of authentic human nuance.\n"
+        "Be calibrated and fair—well-written academic prose by humans can still be formal.\n"
+        "Return ONLY valid JSON with no markdown fences and no extra text using this exact schema:\n"
+        '{"ai_score": 0, "verdict": "Likely Human|Mixed / Edited|Likely AI-Generated", "summary": "...", "flagged_sentences": [{"sentence": "...", "reason": "..."}], "tips": ["..."]}'
+    )
+
+    raw, provider = await call_free_llm(sys_prompt, text, 0.2)
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+
+    try:
+        parsed = json.loads(cleaned)
+        ai_score = max(0, min(100, int(parsed.get("ai_score", 50))))
+        verdict = str(parsed.get("verdict", "Mixed / Edited"))
+        summary = str(parsed.get("summary", ""))
+        flagged = parsed.get("flagged_sentences", []) if isinstance(parsed.get("flagged_sentences"), list) else []
+        tips = parsed.get("tips", []) if isinstance(parsed.get("tips"), list) else []
+    except Exception:
+        ai_score = 50
+        verdict = "Mixed / Edited"
+        summary = cleaned[:300]
+        flagged = []
+        tips = []
+
+    return {
+        "ai_score": ai_score,
+        "verdict": verdict,
+        "summary": summary,
+        "flagged_sentences": flagged,
+        "tips": tips,
+        "burstiness_std": std_dev,
+        "avg_sentence_len": round(avg_len, 1),
+        "provider": provider,
+    }
+
+
 @app.get("/api/status")
 async def api_status():
     return {
         "status": "ok",
-        "version": "1.2.0",
+        "version": "1.3.0",
         "gemini_ready": bool(GEMINI_API_KEY),
         "groq_ready": bool(GROQ_API_KEY),
     }
@@ -288,13 +343,14 @@ UI_HTML = """<!DOCTYPE html>
       <div class="w-8 h-8 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center">C</div>
       <div>
         <span class="font-bold text-lg text-slate-900">Cite<span class="text-emerald-600">loom</span></span>
-        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.2</span>
+        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.3</span>
       </div>
     </div>
 
     <nav class="flex items-center bg-slate-100 p-1 rounded-lg text-xs font-medium">
       <button id="tabParaphrase" onclick="switchTool('paraphrase')" class="px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm">Paraphraser</button>
       <button id="tabGrammar" onclick="switchTool('grammar')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900">Grammar Checker</button>
+      <button id="tabDetect" onclick="switchTool('detect')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900">AI Detector</button>
     </nav>
 
     <span id="statusBadge" class="text-xs px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 hidden md:inline-block">Checking...</span>
@@ -405,20 +461,76 @@ UI_HTML = """<!DOCTYPE html>
     </section>
   </main>
 
+  <!-- TOOL 3: AI DETECTOR -->
+  <main id="toolDetect" class="hidden flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-xs">
+        <span class="font-semibold text-slate-700">Text to Analyze</span>
+        <span class="text-slate-400">Min 15 words recommended</span>
+      </div>
+      <textarea id="detectInput" rows="12" placeholder="Paste an essay, abstract, or paragraph to estimate AI-generation likelihood..."
+        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
+      <div class="p-3 border-t border-slate-100 flex items-center justify-between bg-white">
+        <span class="text-xs text-slate-400">Estimate only — not definitive proof</span>
+        <button onclick="runDetect()" id="detectBtn"
+          class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
+          Scan Text
+        </button>
+      </div>
+    </section>
+
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-slate-800">AI Detection Report</h2>
+        <span id="detectMeta" class="text-xs text-slate-500"></span>
+      </div>
+      <div class="p-4 space-y-4 flex-1 overflow-y-auto">
+        <div class="p-4 rounded-xl bg-slate-50 border border-slate-200">
+          <div class="flex items-end justify-between mb-2">
+            <div>
+              <div class="text-xs text-slate-500 uppercase tracking-wide font-semibold">Estimated AI Likelihood</div>
+              <div id="detectVerdict" class="text-sm font-semibold text-slate-700 mt-0.5">Waiting for scan...</div>
+            </div>
+            <div id="detectScore" class="text-3xl font-bold text-slate-800">--%</div>
+          </div>
+          <div class="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+            <div id="detectBar" class="h-full bg-emerald-500 transition-all duration-500" style="width: 0%"></div>
+          </div>
+          <div id="detectStats" class="mt-3 text-[11px] text-slate-500 flex gap-4"></div>
+        </div>
+
+        <p id="detectSummary" class="text-xs leading-relaxed text-slate-600"></p>
+
+        <div>
+          <h3 class="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-2">Flagged Sentences</h3>
+          <div id="flaggedList" class="space-y-2 text-xs text-slate-600">No scan run yet.</div>
+        </div>
+
+        <div id="tipsBox" class="hidden">
+          <h3 class="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-2">How to Sound More Natural</h3>
+          <ul id="tipsList" class="list-disc pl-4 space-y-1 text-xs text-slate-600"></ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
   <script>
     let currentMode = 'standard';
     const STORAGE_KEY = 'citeloom_style_profiles_v1';
 
     function switchTool(tool) {
-      const isPara = tool === 'paraphrase';
-      document.getElementById('toolParaphrase').classList.toggle('hidden', !isPara);
-      document.getElementById('toolGrammar').classList.toggle('hidden', isPara);
-      document.getElementById('tabParaphrase').className = isPara
-        ? 'px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm'
-        : 'px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900';
-      document.getElementById('tabGrammar').className = !isPara
-        ? 'px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm'
-        : 'px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900';
+      const tabs = {
+        paraphrase: ['toolParaphrase', 'tabParaphrase'],
+        grammar: ['toolGrammar', 'tabGrammar'],
+        detect: ['toolDetect', 'tabDetect'],
+      };
+      Object.entries(tabs).forEach(([key, [mainId, tabId]]) => {
+        const active = key === tool;
+        document.getElementById(mainId).classList.toggle('hidden', !active);
+        document.getElementById(tabId).className = active
+          ? 'px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm'
+          : 'px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900';
+      });
     }
 
     function getProfiles() {
@@ -599,6 +711,75 @@ UI_HTML = """<!DOCTYPE html>
       } finally {
         btn.disabled = false;
         btn.textContent = 'Check Grammar';
+      }
+    }
+
+    async function runDetect() {
+      const text = document.getElementById('detectInput').value.trim();
+      const btn = document.getElementById('detectBtn');
+      const scoreEl = document.getElementById('detectScore');
+      const verdictEl = document.getElementById('detectVerdict');
+      const barEl = document.getElementById('detectBar');
+      const summaryEl = document.getElementById('detectSummary');
+      const statsEl = document.getElementById('detectStats');
+      const flaggedEl = document.getElementById('flaggedList');
+      const tipsBox = document.getElementById('tipsBox');
+      const tipsList = document.getElementById('tipsList');
+      const metaEl = document.getElementById('detectMeta');
+
+      if (!text) return alert('Please paste some text first.');
+
+      btn.disabled = true;
+      btn.textContent = 'Scanning...';
+      verdictEl.textContent = 'Analyzing patterns...';
+      scoreEl.textContent = '--%';
+      flaggedEl.textContent = 'Scanning sentences...';
+
+      try {
+        const res = await fetch('/api/detect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Error');
+
+        const s = data.ai_score;
+        scoreEl.textContent = s + '%';
+        verdictEl.textContent = data.verdict;
+        barEl.style.width = s + '%';
+        barEl.className = 'h-full transition-all duration-500 ' + (
+          s < 35 ? 'bg-emerald-500' : s < 65 ? 'bg-amber-500' : 'bg-rose-500'
+        );
+        summaryEl.textContent = data.summary || '';
+        statsEl.innerHTML = `<span>Avg sentence length: <b>${data.avg_sentence_len}</b> words</span><span>Burstiness (SD): <b>${data.burstiness_std}</b></span>`;
+        metaEl.textContent = data.provider;
+
+        const flagged = data.flagged_sentences || [];
+        if (flagged.length === 0) {
+          flaggedEl.innerHTML = '<div class="p-2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">No strongly AI-like sentences flagged.</div>';
+        } else {
+          flaggedEl.innerHTML = flagged.map(f => `
+            <div class="p-2.5 rounded-lg bg-rose-50 border border-rose-200">
+              <div class="text-slate-800 italic mb-1">"${f.sentence || ''}"</div>
+              <div class="text-[11px] text-rose-700">${f.reason || ''}</div>
+            </div>
+          `).join('');
+        }
+
+        const tips = data.tips || [];
+        if (tips.length > 0) {
+          tipsBox.classList.remove('hidden');
+          tipsList.innerHTML = tips.map(t => `<li>${t}</li>`).join('');
+        } else {
+          tipsBox.classList.add('hidden');
+        }
+      } catch (e) {
+        verdictEl.textContent = 'Error: ' + e.message;
+        flaggedEl.textContent = '';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Scan Text';
       }
     }
   </script>
