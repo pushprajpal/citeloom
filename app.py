@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.5.0")
+app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.6.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -31,6 +31,7 @@ class ParaphraseRequest(BaseModel):
     custom_style: Optional[str] = ""
     subject: Optional[str] = "General"
     hindi_to_english: bool = False
+    avoid_patterns: List[str] = []
 
 
 class GrammarRequest(BaseModel):
@@ -53,6 +54,11 @@ class SimilarityRequest(BaseModel):
     check_web: bool = True
 
 
+class LearnRequest(BaseModel):
+    flagged_text: str
+    report_type: str = "both"  # similarity | ai | both
+
+
 def _normalize_words(text: str) -> List[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
@@ -69,10 +75,9 @@ def compute_ngram_overlap(draft: str, source: str, k: int = 5) -> dict:
             "matched_words": 0,
             "total_words": len(d_words),
             "matched_phrases": [],
-            "highlighted_indices": [],
+            "char_spans": [],
         }
 
-    # Build hash set of source k-grams for fast lookup
     s_grams = set()
     for i in range(len(s_words) - k + 1):
         gram = " ".join(s_words[i : i + k])
@@ -88,7 +93,6 @@ def compute_ngram_overlap(draft: str, source: str, k: int = 5) -> dict:
                 matched_word_idx.add(j)
             raw_spans.append((i, i + k))
 
-    # Merge contiguous spans
     merged = []
     for start, end in raw_spans:
         if merged and start <= merged[-1][1]:
@@ -117,17 +121,17 @@ def compute_ngram_overlap(draft: str, source: str, k: int = 5) -> dict:
     }
 
 
-def extract_query_sentences(text: str, max_queries: int = 3) -> List[str]:
-    """Pick the most informative sentences to query against OpenAlex & Crossref."""
+def extract_query_sentences(text: str, max_queries: int = 2) -> List[str]:
     sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if len(s.split()) >= 7]
     if not sents:
         return [text.strip()[:180]] if len(text.split()) >= 4 else []
-    # Prefer sentences with numbers, technical words, or moderate length
+
     def score(s: str) -> int:
         words = s.split()
         bonus = 3 if re.search(r"\d", s) else 0
         long_words = sum(1 for w in words if len(w) >= 8)
         return bonus + long_words + min(len(words), 25)
+
     ranked = sorted(sents, key=score, reverse=True)
     return [q[:220] for q in ranked[:max_queries]]
 
@@ -144,7 +148,6 @@ def reconstruct_openalex_abstract(inv_idx: dict) -> str:
 
 
 async def search_academic_corpus(draft: str) -> List[dict]:
-    """Search OpenAlex & Crossref (free, no API key required) for matching published works."""
     queries = extract_query_sentences(draft, max_queries=2)
     if not queries:
         return []
@@ -154,10 +157,9 @@ async def search_academic_corpus(draft: str) -> List[dict]:
 
     async with httpx.AsyncClient(
         timeout=10.0,
-        headers={"User-Agent": "Citeloom/1.5 (mailto:contact@citeloom.pushparajpal.in)"},
+        headers={"User-Agent": "Citeloom/1.6 (mailto:contact@citeloom.pushparajpal.in)"},
     ) as client:
         for q in queries:
-            # 1. OpenAlex search
             try:
                 oa_r = await client.get(
                     "https://api.openalex.org/works",
@@ -189,7 +191,6 @@ async def search_academic_corpus(draft: str) -> List[dict]:
             except Exception:
                 pass
 
-            # 2. Crossref search (fast backup)
             try:
                 cr_r = await client.get(
                     "https://api.crossref.org/works",
@@ -239,6 +240,7 @@ def build_system_prompt(
     custom_style: str,
     subject: str,
     hindi_to_english: bool,
+    avoid_patterns: List[str],
 ) -> str:
     mode_guides = {
         "standard": "Rewrite clearly while keeping the original meaning and balanced academic tone.",
@@ -261,7 +263,7 @@ def build_system_prompt(
     rules = [
         "You are Citeloom, an expert academic paraphrasing assistant for university students and professors.",
         mode_guides.get(mode, mode_guides["standard"]),
-        syn_map.get(syn_map.get(synonym_level, "medium"), syn_map["medium"]) if False else syn_map.get(synonym_level, syn_map["medium"]),
+        syn_map.get(synonym_level, syn_map["medium"]),
         "Always use proper English capitalization and punctuation (capitalize the first word of every sentence, even if the user's style sample is lowercase).",
         "Preserve all citations (e.g., [1], [60, 64–66], (Smith et al., 2024)), numbers, units, and chemical/technical terms accurately.",
         "Return ONLY the rewritten text. Do not add introductions, explanations, or quotation marks.",
@@ -278,6 +280,14 @@ def build_system_prompt(
         rules.append(
             f"User's Style DNA sample for {subject} (mirror this tone, simplicity, and rhythm, NOT its topic):\n\"\"\"{custom_style.strip()}\"\"\""
         )
+    if avoid_patterns:
+        clean_rules = [p.strip() for p in avoid_patterns if p and p.strip()][:25]
+        if clean_rules:
+            rules.append(
+                "LEARNED AVOIDANCE MEMORY (extracted from prior flagged/highlighted reports). "
+                "Actively avoid reusing these exact phrases, transitions, or sentence habits, and restructure sentences naturally:\n- "
+                + "\n- ".join(clean_rules)
+            )
     return "\n".join(rules)
 
 
@@ -389,7 +399,7 @@ async def api_paraphrase(req: ParaphraseRequest):
     if len(req.text.strip().split()) < 3:
         raise HTTPException(status_code=400, detail="Please enter at least 3 words.")
     base_temp = {"low": 0.45, "medium": 0.72, "high": 0.88}.get(req.synonym_level, 0.72)
-    temp = max(base_temp, 0.78) if req.mode == "my_style" else base_temp
+    temp = max(base_temp, 0.78) if req.mode in ("my_style", "humanize") else base_temp
 
     sys_prompt = build_system_prompt(
         req.mode,
@@ -398,6 +408,7 @@ async def api_paraphrase(req: ParaphraseRequest):
         req.custom_style or "",
         req.subject or "General",
         req.hindi_to_english,
+        req.avoid_patterns,
     )
     out_text, provider = await call_free_llm(sys_prompt, req.text.strip(), temp)
 
@@ -409,6 +420,42 @@ async def api_paraphrase(req: ParaphraseRequest):
         "paraphrased_text": out_text,
         "provider": provider,
         "change_percent": change_pct,
+        "applied_rules": len(req.avoid_patterns),
+    }
+
+
+@app.post("/api/learn-patterns")
+async def api_learn_patterns(req: LearnRequest):
+    text = req.flagged_text.strip()
+    if len(text.split()) < 4:
+        raise HTTPException(status_code=400, detail="Please paste at least 4 words of highlighted/flagged text.")
+
+    sys_prompt = (
+        "You are Citeloom Pattern Learner. Analyze the provided highlighted/flagged text from a similarity or AI-detection report.\n"
+        f"Report type: {req.report_type}.\n"
+        "Extract concrete, reusable avoidance rules so a paraphraser can rewrite future drafts more naturally and originally.\n"
+        "Return ONLY valid JSON with no markdown fences and no extra text using this exact schema:\n"
+        '{"avoid_phrases": ["short phrase 1", "short phrase 2"], "structural_habits": ["habit 1"], "rewrite_rules": ["actionable rule 1"]}'
+    )
+
+    raw, provider = await call_free_llm(sys_prompt, text, 0.2)
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+
+    try:
+        parsed = json.loads(cleaned)
+        avoid_phrases = parsed.get("avoid_phrases", []) if isinstance(parsed.get("avoid_phrases"), list) else []
+        structural_habits = parsed.get("structural_habits", []) if isinstance(parsed.get("structural_habits"), list) else []
+        rewrite_rules = parsed.get("rewrite_rules", []) if isinstance(parsed.get("rewrite_rules"), list) else []
+    except Exception:
+        avoid_phrases = []
+        structural_habits = []
+        rewrite_rules = [cleaned[:200]]
+
+    return {
+        "avoid_phrases": [str(x).strip() for x in avoid_phrases if str(x).strip()][:10],
+        "structural_habits": [str(x).strip() for x in structural_habits if str(x).strip()][:6],
+        "rewrite_rules": [str(x).strip() for x in rewrite_rules if str(x).strip()][:6],
+        "provider": provider,
     }
 
 
@@ -574,7 +621,7 @@ async def api_similarity(req: SimilarityRequest):
 async def api_status():
     return {
         "status": "ok",
-        "version": "1.5.0",
+        "version": "1.6.0",
         "gemini_ready": bool(GEMINI_API_KEY),
         "groq_ready": bool(GROQ_API_KEY),
     }
@@ -592,28 +639,26 @@ UI_HTML = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Citeloom • Academic Writing Suite</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = { darkMode: 'class' }
-  </script>
+  <script>tailwind.config = { darkMode: 'class' }</script>
   <style>
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
   </style>
 </head>
 <body class="min-h-screen bg-gradient-to-br from-slate-50 via-white to-slate-100 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950 text-slate-800 dark:text-slate-100 flex flex-col transition-colors duration-200">
-  <!-- HEADER -->
   <header class="sticky top-0 z-20 bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-slate-200 dark:border-slate-800">
     <div class="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
       <div class="flex items-center gap-2.5 shrink-0">
         <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white font-bold flex items-center justify-center shadow-sm">C</div>
         <div class="leading-tight">
           <span class="font-bold text-lg tracking-tight text-slate-900 dark:text-white">Cite<span class="text-emerald-600 dark:text-emerald-400">loom</span></span>
-          <span class="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hidden sm:inline">v1.5</span>
+          <span class="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hidden sm:inline">v1.6</span>
         </div>
       </div>
 
       <div class="flex items-center gap-2">
-        <span id="statusBadge" class="text-[11px] px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hidden sm:inline-block">Checking...</span>
+        <span id="memoryBadge" class="text-[11px] px-2.5 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hidden sm:inline-block">🧠 0 rules</span>
+        <span id="statusBadge" class="text-[11px] px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hidden md:inline-block">Checking...</span>
         <button onclick="toggleTheme()" id="themeBtn" title="Toggle Dark/Light mode"
           class="w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center justify-center text-base transition">
           🌙
@@ -621,7 +666,6 @@ UI_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- COLOR-CODED TOOL NAVIGATION (Mobile scrollable) -->
     <div class="max-w-6xl mx-auto px-4 pb-2.5">
       <nav class="flex items-center gap-2 overflow-x-auto no-scrollbar text-xs font-semibold">
         <button id="tabParaphrase" onclick="switchTool('paraphrase')"
@@ -648,7 +692,7 @@ UI_HTML = """<!DOCTYPE html>
     </div>
   </header>
 
-  <!-- TOOL 1: PARAPHRASER (EMERALD) -->
+  <!-- TOOL 1: PARAPHRASER -->
   <main id="toolParaphrase" class="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
     <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
       <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-emerald-50/50 dark:bg-emerald-950/20 flex flex-wrap items-center gap-1.5 text-xs">
@@ -689,6 +733,10 @@ UI_HTML = """<!DOCTYPE html>
 
       <div class="px-4 py-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-400 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
         <span id="paraStats">0 words • 0 min read</span>
+        <label class="flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400 cursor-pointer">
+          <input type="checkbox" id="useMemoryToggle" checked class="rounded border-indigo-300" />
+          <span>Use Learned Patterns</span>
+        </label>
       </div>
 
       <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 bg-white dark:bg-slate-900">
@@ -716,7 +764,7 @@ UI_HTML = """<!DOCTYPE html>
     </section>
   </main>
 
-  <!-- TOOL 2: GRAMMAR CHECKER (BLUE) -->
+  <!-- TOOL 2: GRAMMAR CHECKER -->
   <main id="toolGrammar" class="hidden flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
     <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
       <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-blue-50/60 dark:bg-blue-950/20 flex items-center justify-between text-xs">
@@ -760,7 +808,7 @@ UI_HTML = """<!DOCTYPE html>
     </section>
   </main>
 
-  <!-- TOOL 3: AI DETECTOR (AMBER) -->
+  <!-- TOOL 3: AI DETECTOR -->
   <main id="toolDetect" class="hidden flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
     <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
       <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-amber-50/60 dark:bg-amber-950/20 flex items-center justify-between text-xs">
@@ -800,14 +848,11 @@ UI_HTML = """<!DOCTYPE html>
           </div>
           <div id="detectStats" class="mt-3 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-4 gap-y-1"></div>
         </div>
-
         <p id="detectSummary" class="text-xs leading-relaxed text-slate-600 dark:text-slate-300"></p>
-
         <div>
           <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">Flagged Sentences</h3>
           <div id="flaggedList" class="space-y-2 text-xs text-slate-600 dark:text-slate-300">No scan run yet.</div>
         </div>
-
         <div id="tipsBox" class="hidden">
           <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">How to Sound More Natural</h3>
           <ul id="tipsList" class="list-disc pl-4 space-y-1 text-xs text-slate-600 dark:text-slate-300"></ul>
@@ -816,7 +861,7 @@ UI_HTML = """<!DOCTYPE html>
     </section>
   </main>
 
-  <!-- TOOL 4: CITATION GENERATOR (PURPLE) -->
+  <!-- TOOL 4: CITATIONS -->
   <main id="toolCite" class="hidden flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
     <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
       <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-purple-50/60 dark:bg-purple-950/20 flex items-center justify-between text-xs">
@@ -855,7 +900,6 @@ UI_HTML = """<!DOCTYPE html>
           </div>
           <div id="citeSelected" class="text-sm text-slate-800 dark:text-slate-100 whitespace-pre-wrap leading-relaxed">Your formatted citation will appear here.</div>
         </div>
-
         <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2">
           <div>
             <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">In-Text Citation</div>
@@ -864,9 +908,7 @@ UI_HTML = """<!DOCTYPE html>
           <button onclick="copyText('citeInText', this)"
             class="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 dark:bg-slate-700 text-white shrink-0">Copy</button>
         </div>
-
         <p id="citeNote" class="text-xs text-amber-700 dark:text-amber-400 hidden"></p>
-
         <div>
           <h3 class="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">All Formats</h3>
           <div id="citeAllList" class="space-y-2 text-xs text-slate-600 dark:text-slate-300">No citation generated yet.</div>
@@ -875,40 +917,64 @@ UI_HTML = """<!DOCTYPE html>
     </section>
   </main>
 
-  <!-- TOOL 5: SIMILARITY & ORIGINALITY SUITE (ROSE) -->
+  <!-- TOOL 5: SIMILARITY + PATTERN LEARNER -->
   <main id="toolSim" class="hidden flex-1 max-w-6xl w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
-      <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-rose-50/60 dark:bg-rose-950/20 flex items-center justify-between text-xs">
-        <span class="font-semibold text-rose-900 dark:text-rose-200">Your Draft</span>
-        <label class="flex items-center gap-1.5 text-rose-800 dark:text-rose-300 cursor-pointer">
-          <input type="checkbox" id="simCheckWeb" checked class="rounded border-rose-300" />
-          <span>Search OpenAlex + Crossref</span>
-        </label>
-      </div>
-      <textarea id="simDraft" rows="8" oninput="updateStats('simDraft', 'simStatsInput')"
-        placeholder="Paste your draft paragraph or abstract to check similarity..."
-        class="w-full p-4 text-sm leading-relaxed resize-none bg-transparent focus:outline-none placeholder:text-slate-400 border-b border-slate-100 dark:border-slate-800"></textarea>
+    <div class="flex flex-col gap-4">
+      <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
+        <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-rose-50/60 dark:bg-rose-950/20 flex items-center justify-between text-xs">
+          <span class="font-semibold text-rose-900 dark:text-rose-200">Your Draft</span>
+          <label class="flex items-center gap-1.5 text-rose-800 dark:text-rose-300 cursor-pointer">
+            <input type="checkbox" id="simCheckWeb" checked class="rounded border-rose-300" />
+            <span>Search OpenAlex + Crossref</span>
+          </label>
+        </div>
+        <textarea id="simDraft" rows="6" oninput="updateStats('simDraft', 'simStatsInput')"
+          placeholder="Paste your draft paragraph or abstract to check similarity..."
+          class="w-full p-4 text-sm leading-relaxed resize-none bg-transparent focus:outline-none placeholder:text-slate-400 border-b border-slate-100 dark:border-slate-800"></textarea>
+        <div class="px-4 py-1.5 text-[11px] text-slate-400 bg-slate-50/50 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-800 flex justify-between">
+          <span id="simStatsInput">0 words • 0 min read</span>
+          <span class="text-rose-600/80 dark:text-rose-400/80">Optional: Source text below</span>
+        </div>
+        <textarea id="simSource" rows="4"
+          placeholder="(Optional) Paste a reference paper / source text here for exact word-for-word highlighting..."
+          class="w-full p-4 text-xs leading-relaxed resize-none bg-slate-50/40 dark:bg-slate-950/30 focus:outline-none placeholder:text-slate-400"></textarea>
+        <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900">
+          <button onclick="sendToParaphraser()"
+            class="px-3.5 py-2 rounded-xl border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition">
+            ✍️ Fix in Paraphraser
+          </button>
+          <button onclick="runSimilarity()" id="simBtn"
+            class="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold shadow-sm transition">
+            Check Similarity
+          </button>
+        </div>
+      </section>
 
-      <div class="px-4 py-1.5 text-[11px] text-slate-400 bg-slate-50/50 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-800 flex justify-between">
-        <span id="simStatsInput">0 words • 0 min read</span>
-        <span class="text-rose-600/80 dark:text-rose-400/80">Optional: Compare with source below</span>
-      </div>
-
-      <textarea id="simSource" rows="5"
-        placeholder="(Optional) Paste a reference paper / source text here for exact word-for-word highlighting..."
-        class="w-full p-4 text-xs leading-relaxed resize-none bg-slate-50/40 dark:bg-slate-950/30 focus:outline-none placeholder:text-slate-400"></textarea>
-
-      <div class="p-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900">
-        <button onclick="sendToParaphraser()"
-          class="px-3.5 py-2 rounded-xl border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition">
-          ✍️ Fix in Paraphraser
-        </button>
-        <button onclick="runSimilarity()" id="simBtn"
-          class="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold shadow-sm transition">
-          Check Similarity
-        </button>
-      </div>
-    </section>
+      <!-- FEEDBACK LOOP: TRAIN FROM TURNITIN / FLAGGED TEXT -->
+      <section class="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900 shadow-sm flex flex-col overflow-hidden">
+        <div class="p-3 border-b border-indigo-100 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/30 flex items-center justify-between text-xs">
+          <span class="font-semibold text-indigo-900 dark:text-indigo-200">🧠 Train Citeloom (Avoidance Memory)</span>
+          <button onclick="clearLearnedPatterns()" class="text-[11px] text-rose-600 dark:text-rose-400 hover:underline">Clear Rules</button>
+        </div>
+        <div class="p-3 space-y-2.5">
+          <textarea id="learnInput" rows="3"
+            placeholder="Paste highlighted/flagged sentences from a Turnitin similarity or AI report here..."
+            class="w-full p-2.5 text-xs border border-indigo-200 dark:border-indigo-800 rounded-xl bg-slate-50 dark:bg-slate-950/50 focus:outline-none"></textarea>
+          <div class="flex items-center justify-between gap-2">
+            <select id="learnType" class="text-xs border border-indigo-200 dark:border-indigo-800 rounded-lg px-2 py-1 bg-white dark:bg-slate-800">
+              <option value="both" selected>Similarity + AI Report</option>
+              <option value="similarity">Similarity Only</option>
+              <option value="ai">AI Detection Only</option>
+            </select>
+            <button onclick="runLearn()" id="learnBtn"
+              class="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition">
+              Learn Patterns
+            </button>
+          </div>
+          <div id="learnedList" class="text-[11px] text-slate-600 dark:text-slate-300 max-h-36 overflow-y-auto space-y-1"></div>
+        </div>
+      </section>
+    </div>
 
     <section class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden">
       <div class="p-3 border-b border-slate-100 dark:border-slate-800 bg-rose-50/60 dark:bg-rose-950/20 flex items-center justify-between">
@@ -945,6 +1011,7 @@ UI_HTML = """<!DOCTYPE html>
   <script>
     let currentMode = 'standard';
     const STORAGE_KEY = 'citeloom_style_profiles_v1';
+    const LEARN_KEY = 'citeloom_avoid_patterns_v1';
     const THEME_KEY = 'citeloom_theme';
 
     function applyTheme(dark) {
@@ -958,13 +1025,67 @@ UI_HTML = """<!DOCTYPE html>
     }
     applyTheme(localStorage.getItem(THEME_KEY) === 'dark');
 
+    function getLearnedPatterns() {
+      try {
+        const raw = localStorage.getItem(LEARN_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+      } catch (e) { return []; }
+    }
+    function saveLearnedPatterns(arr) {
+      const dedup = [...new Set(arr.map(x => String(x).trim()).filter(Boolean))].slice(-30);
+      localStorage.setItem(LEARN_KEY, JSON.stringify(dedup));
+      renderLearnedPatterns();
+    }
+    function clearLearnedPatterns() {
+      if (!confirm('Clear all learned avoidance rules?')) return;
+      localStorage.removeItem(LEARN_KEY);
+      renderLearnedPatterns();
+    }
+    function renderLearnedPatterns() {
+      const arr = getLearnedPatterns();
+      document.getElementById('memoryBadge').textContent = `🧠 ${arr.length} rule${arr.length === 1 ? '' : 's'}`;
+      const el = document.getElementById('learnedList');
+      if (arr.length === 0) {
+        el.innerHTML = '<span class="text-slate-400">No patterns learned yet. Paste highlighted report text above.</span>';
+      } else {
+        el.innerHTML = arr.map(r => `<div class="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-100 dark:border-indigo-900">• ${escapeHtml(r)}</div>`).join('');
+      }
+    }
+
+    async function runLearn() {
+      const flagged_text = document.getElementById('learnInput').value.trim();
+      const report_type = document.getElementById('learnType').value;
+      const btn = document.getElementById('learnBtn');
+      if (!flagged_text) return alert('Paste some highlighted/flagged sentences first.');
+      btn.disabled = true; btn.textContent = 'Learning...';
+      try {
+        const res = await fetch('/api/learn-patterns', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ flagged_text, report_type })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Error');
+        const newRules = [
+          ...(data.avoid_phrases || []).map(p => `Avoid phrase: "${p}"`),
+          ...(data.structural_habits || []).map(h => `Avoid habit: ${h}`),
+          ...(data.rewrite_rules || [])
+        ];
+        saveLearnedPatterns([...getLearnedPatterns(), ...newRules]);
+        document.getElementById('learnInput').value = '';
+      } catch (e) {
+        alert('Error: ' + e.message);
+      } finally {
+        btn.disabled = false; btn.textContent = 'Learn Patterns';
+      }
+    }
+
     function updateStats(inputId, statsId) {
       const txt = document.getElementById(inputId).value.trim();
       const words = txt ? txt.split(/\\s+/).length : 0;
       const mins = Math.max(0, Math.ceil(words / 200));
       document.getElementById(statsId).textContent = `${words} word${words === 1 ? '' : 's'} • ${words === 0 ? 0 : mins} min read`;
     }
-
     function copyText(elId, btn) {
       const text = document.getElementById(elId).innerText;
       navigator.clipboard.writeText(text);
@@ -972,10 +1093,11 @@ UI_HTML = """<!DOCTYPE html>
       btn.textContent = 'Copied ✓';
       setTimeout(() => btn.textContent = old, 1200);
     }
-
+    function escapeHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
     function formatMarkdownItalics(str) {
-      const safe = String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      return safe
+      return escapeHtml(str)
         .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')
         .replace(/\\*([^*]+)\\*/g, '<em>$1</em>');
     }
@@ -1064,6 +1186,7 @@ UI_HTML = """<!DOCTYPE html>
     }
 
     initSubjects();
+    renderLearnedPatterns();
     checkStatus();
 
     function setMode(mode, btn) {
@@ -1086,6 +1209,8 @@ UI_HTML = """<!DOCTYPE html>
       btn.disabled = true; btn.textContent = 'Working...'; out.textContent = 'Rewriting your text...'; meta.textContent = '';
       try {
         const freezeRaw = document.getElementById('freezeWords').value || '';
+        const useMem = document.getElementById('useMemoryToggle').checked;
+        const avoid_patterns = useMem ? getLearnedPatterns() : [];
         const res = await fetch('/api/paraphrase', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1093,13 +1218,15 @@ UI_HTML = """<!DOCTYPE html>
             freeze_words: freezeRaw.split(',').map(s => s.trim()).filter(Boolean),
             custom_style: document.getElementById('styleSample').value || '',
             subject: document.getElementById('subjectSelect').value || 'General',
-            hindi_to_english: document.getElementById('hindiToggle').checked
+            hindi_to_english: document.getElementById('hindiToggle').checked,
+            avoid_patterns
           })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Error');
         out.textContent = data.paraphrased_text;
-        meta.textContent = `${data.provider} • Changed ${data.change_percent}%`;
+        const ruleInfo = data.applied_rules ? ` • 🧠 ${data.applied_rules} rules` : '';
+        meta.textContent = `${data.provider} • Changed ${data.change_percent}%${ruleInfo}`;
       } catch (e) { out.textContent = 'Error: ' + e.message; }
       finally { btn.disabled = false; btn.textContent = 'Paraphrase'; }
     }
@@ -1122,10 +1249,9 @@ UI_HTML = """<!DOCTYPE html>
         out.textContent = data.corrected_text;
         const count = (data.issues || []).length;
         meta.textContent = `${data.provider} • ${count} fix${count === 1 ? '' : 'es'}`;
-        if (count === 0) {
-          list.innerHTML = '<div class="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">No major issues found! Your text looks clean.</div>';
-        } else {
-          list.innerHTML = data.issues.map(item => `
+        list.innerHTML = count === 0
+          ? '<div class="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">No major issues found! Your text looks clean.</div>'
+          : data.issues.map(item => `
             <div class="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
               <div class="flex flex-wrap items-center gap-1.5 mb-1">
                 <span class="px-1.5 py-0.5 rounded bg-blue-100 dark:bg-blue-900/50 text-blue-800 dark:text-blue-200 font-semibold text-[10px]">${item.type || 'Fix'}</span>
@@ -1136,7 +1262,6 @@ UI_HTML = """<!DOCTYPE html>
               <div class="text-slate-500 dark:text-slate-400 text-[11px]">${item.reason || ''}</div>
             </div>
           `).join('');
-        }
       } catch (e) { out.textContent = 'Error: ' + e.message; list.textContent = ''; }
       finally { btn.disabled = false; btn.textContent = 'Check Grammar'; }
     }
@@ -1221,21 +1346,15 @@ UI_HTML = """<!DOCTYPE html>
       finally { btn.disabled = false; btn.textContent = 'Generate Citation'; }
     }
 
-    function escapeHtml(s) {
-      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    }
-
     function renderHighlightedDraft(draft, spans) {
       if (!spans || spans.length === 0) return escapeHtml(draft);
-      let out = '';
-      let pos = 0;
+      let out = '', pos = 0;
       for (const [start, end] of spans) {
         out += escapeHtml(draft.slice(pos, start));
         out += `<mark class="bg-rose-200 dark:bg-rose-900/70 text-rose-950 dark:text-rose-100 px-0.5 rounded">${escapeHtml(draft.slice(start, end))}</mark>`;
         pos = end;
       }
-      out += escapeHtml(draft.slice(pos));
-      return out;
+      return out + escapeHtml(draft.slice(pos));
     }
 
     async function runSimilarity() {
@@ -1250,13 +1369,9 @@ UI_HTML = """<!DOCTYPE html>
       const hlEl = document.getElementById('simHighlighted');
       const acadEl = document.getElementById('simAcademicList');
       const metaEl = document.getElementById('simMeta');
-
       if (!draft) return alert('Please paste your draft first.');
       btn.disabled = true; btn.textContent = 'Checking...';
-      verdictEl.textContent = 'Scanning academic sources & overlap...';
-      scoreEl.textContent = '--%';
-      acadEl.textContent = 'Searching OpenAlex & Crossref...';
-
+      verdictEl.textContent = 'Scanning academic sources & overlap...'; scoreEl.textContent = '--%'; acadEl.textContent = 'Searching OpenAlex & Crossref...';
       try {
         const res = await fetch('/api/similarity', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1264,21 +1379,16 @@ UI_HTML = """<!DOCTYPE html>
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Error');
-
         const s = data.overall_similarity || 0;
         scoreEl.textContent = s + '%';
         verdictEl.textContent = data.verdict;
         barEl.style.width = Math.min(100, s) + '%';
         barEl.className = 'h-full transition-all duration-500 ' + (s < 15 ? 'bg-emerald-500' : s < 30 ? 'bg-amber-500' : 'bg-rose-500');
         metaEl.textContent = data.local_comparison ? `Local: ${data.local_comparison.matched_words}/${data.local_comparison.total_words} words` : 'Academic Corpus Scan';
-
         if (data.local_comparison) {
           hlBox.classList.remove('hidden');
           hlEl.innerHTML = renderHighlightedDraft(draft, data.local_comparison.char_spans || []);
-        } else {
-          hlBox.classList.add('hidden');
-        }
-
+        } else { hlBox.classList.add('hidden'); }
         const matches = data.academic_matches || [];
         if (!check_web) {
           acadEl.innerHTML = '<div class="text-slate-400">Online corpus search was turned off.</div>';
@@ -1295,12 +1405,8 @@ UI_HTML = """<!DOCTYPE html>
             </div>
           `).join('');
         }
-      } catch (e) {
-        verdictEl.textContent = 'Error: ' + e.message;
-        acadEl.textContent = '';
-      } finally {
-        btn.disabled = false; btn.textContent = 'Check Similarity';
-      }
+      } catch (e) { verdictEl.textContent = 'Error: ' + e.message; acadEl.textContent = ''; }
+      finally { btn.disabled = false; btn.textContent = 'Check Similarity'; }
     }
   </script>
 </body>
