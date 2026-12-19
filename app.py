@@ -1,0 +1,310 @@
+import os
+import re
+from typing import List, Optional
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+
+
+class ParaphraseRequest(BaseModel):
+    text: str
+    mode: str = "standard"
+    synonym_level: str = "medium"
+    freeze_words: List[str] = []
+    custom_style: Optional[str] = ""
+
+
+def build_system_prompt(mode: str, synonym_level: str, freeze_words: List[str], custom_style: str) -> str:
+    mode_guides = {
+        "standard": "Rewrite clearly while keeping the original meaning and balanced academic tone.",
+        "fluency": "Improve grammar, flow, and readability with minimal structural disruption.",
+        "academic": "Rewrite in polished, publication-ready scholarly prose suitable for peer-reviewed journals.",
+        "formal": "Use formal, objective, professional language without contractions.",
+        "humanize": "Vary sentence length naturally (high burstiness), avoid robotic AI clichés, and sound like a thoughtful human researcher.",
+        "shorten": "Make the text more concise while preserving every key fact, number, and citation.",
+        "my_style": "Closely match the sentence rhythm, vocabulary level, and phrasing habits of the user's writing sample.",
+    }
+    syn_map = {
+        "low": "Keep vocabulary changes light and conservative.",
+        "medium": "Use moderate synonym and phrasing variation.",
+        "high": "Use strong lexical and syntactic restructuring while keeping the exact meaning.",
+    }
+    rules = [
+        "You are Citeloom, an expert academic paraphrasing assistant for university students and professors.",
+        mode_guides.get(mode, mode_guides["standard"]),
+        syn_map.get(synonym_level, syn_map["medium"]),
+        "Preserve all citations (e.g., [1], [60, 64–66], (Smith et al., 2024)), numbers, units, and chemical/technical terms accurately.",
+        "Return ONLY the rewritten text. Do not add introductions, explanations, or quotation marks.",
+    ]
+    if freeze_words:
+        rules.append(f"DO NOT change or synonymize these exact terms: {', '.join(freeze_words)}.")
+    if custom_style and custom_style.strip():
+        rules.append(f"Match the writing style of this sample from the user:\n\"\"\"{custom_style.strip()}\"\"\"")
+    return "\n".join(rules)
+
+
+async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float) -> tuple[str, str]:
+    errors = []
+    async with httpx.AsyncClient(timeout=40.0) as client:
+        # 1. Gemini (Auto-discovers active models on your key)
+        if GEMINI_API_KEY:
+            try:
+                list_r = await client.get(
+                    f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+                )
+                gemini_models = []
+                if list_r.status_code == 200:
+                    for m in list_r.json().get("models", []):
+                        methods = m.get("supportedGenerationMethods", [])
+                        name = m.get("name", "").replace("models/", "")
+                        if "generateContent" in methods and "gemini" in name:
+                            if "flash" in name or "pro" in name:
+                                gemini_models.append(name)
+                else:
+                    errors.append(f"Gemini list {list_r.status_code}")
+
+                for g_model in gemini_models[:5]:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent?key={GEMINI_API_KEY}"
+                    payload = {
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"parts": [{"text": user_prompt}]}],
+                        "generationConfig": {"temperature": temperature, "topP": 0.92},
+                    }
+                    r = await client.post(url, json=payload)
+                    if r.status_code == 200:
+                        text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                        if text:
+                            return text, f"Gemini ({g_model})"
+                    errors.append(f"Gemini({g_model}) {r.status_code}")
+            except Exception as e:
+                errors.append(f"Gemini err: {str(e)[:80]}")
+        else:
+            errors.append("GEMINI_API_KEY missing")
+
+        # 2. Groq (Auto-discovers active models on your key)
+        if GROQ_API_KEY:
+            headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+            try:
+                list_r = await client.get("https://api.groq.com/openai/v1/models", headers=headers)
+                groq_models = []
+                if list_r.status_code == 200:
+                    for m in list_r.json().get("data", []):
+                        mid = m.get("id", "")
+                        if any(k in mid for k in ("llama", "qwen", "gemma", "deepseek", "mixtral")) and "guard" not in mid:
+                            groq_models.append(mid)
+                else:
+                    errors.append(f"Groq list {list_r.status_code}")
+
+                for m in groq_models[:5]:
+                    payload = {
+                        "model": m,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": temperature,
+                        "top_p": 0.92,
+                    }
+                    r = await client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload)
+                    if r.status_code == 200:
+                        text = r.json()["choices"][0]["message"]["content"].strip()
+                        if text:
+                            return text, f"Groq ({m})"
+                    errors.append(f"Groq({m}) {r.status_code}")
+            except Exception as e:
+                errors.append(f"Groq err: {str(e)[:80]}")
+        else:
+            errors.append("GROQ_API_KEY missing")
+
+    raise HTTPException(status_code=503, detail=" | ".join(errors) or "No active models found")
+
+
+@app.post("/api/paraphrase")
+async def api_paraphrase(req: ParaphraseRequest):
+    if len(req.text.strip().split()) < 3:
+        raise HTTPException(status_code=400, detail="Please enter at least 3 words.")
+    temp = {"low": 0.35, "medium": 0.65, "high": 0.85}.get(req.synonym_level, 0.65)
+    sys_prompt = build_system_prompt(req.mode, req.synonym_level, req.freeze_words, req.custom_style or "")
+    out_text, provider = await call_free_llm(sys_prompt, req.text.strip(), temp)
+
+    orig_words = set(re.findall(r"[a-z0-9]+", req.text.lower()))
+    new_words = set(re.findall(r"[a-z0-9]+", out_text.lower()))
+    change_pct = round((1 - len(orig_words & new_words) / max(1, len(orig_words | new_words))) * 100, 1)
+
+    return {
+        "paraphrased_text": out_text,
+        "provider": provider,
+        "change_percent": change_pct,
+    }
+
+
+@app.get("/api/status")
+async def api_status():
+    return {
+        "status": "ok",
+        "gemini_ready": bool(GEMINI_API_KEY),
+        "groq_ready": bool(GROQ_API_KEY),
+    }
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Citeloom • Academic Writing Suite</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-800 flex flex-col">
+  <header class="h-14 bg-white border-b border-slate-200 px-5 flex items-center justify-between">
+    <div class="flex items-center gap-2.5">
+      <div class="w-8 h-8 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center">C</div>
+      <div>
+        <span class="font-bold text-lg text-slate-900">Cite<span class="text-emerald-600">loom</span></span>
+        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.0</span>
+      </div>
+    </div>
+    <span id="statusBadge" class="text-xs px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">Checking engine...</span>
+  </header>
+
+  <main class="flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 bg-slate-50 flex flex-wrap items-center gap-1.5 text-xs">
+        <button onclick="setMode('standard', this)" class="m-btn px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium">Standard</button>
+        <button onclick="setMode('fluency', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Fluency</button>
+        <button onclick="setMode('academic', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Academic</button>
+        <button onclick="setMode('formal', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Formal</button>
+        <button onclick="setMode('humanize', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Humanize</button>
+        <button onclick="setMode('shorten', this)" class="m-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700">Shorten</button>
+        <button onclick="setMode('my_style', this)" class="m-btn px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">✍️ My Style</button>
+        <select id="synLevel" class="ml-auto border border-slate-200 rounded px-2 py-0.5 bg-white">
+          <option value="low">Low</option>
+          <option value="medium" selected>Medium</option>
+          <option value="high">High</option>
+        </select>
+      </div>
+
+      <div id="styleBox" class="hidden p-3 bg-indigo-50 border-b border-indigo-100 space-y-2 text-xs">
+        <div class="font-semibold text-indigo-800">Paste 1–2 of your own English sentences (Style DNA):</div>
+        <textarea id="styleSample" rows="2" placeholder="Example: We used the microbial fuel cell for wastewater treatment and electricity generation..."
+          class="w-full p-2 border border-indigo-200 rounded bg-white"></textarea>
+      </div>
+
+      <textarea id="inputText" rows="12" placeholder="Paste your paragraph or academic text here..."
+        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
+
+      <div class="p-3 border-t border-slate-100 flex items-center justify-between gap-2 bg-white">
+        <input id="freezeWords" type="text" placeholder="Lock words (optional): e.g. Geobacter, COD, pH"
+          class="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg" />
+        <button onclick="runParaphrase()" id="runBtn"
+          class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
+          Paraphrase
+        </button>
+      </div>
+    </section>
+
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-slate-800">Paraphrased Output</h2>
+        <span id="metaInfo" class="text-xs text-slate-500"></span>
+      </div>
+      <div id="outputBox" class="flex-1 p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-700">
+        Your rewritten text will appear here.
+      </div>
+      <div class="p-3 border-t border-slate-100 flex justify-end gap-2">
+        <button onclick="navigator.clipboard.writeText(document.getElementById('outputBox').innerText)"
+          class="px-4 py-1.5 rounded-lg bg-slate-800 text-white text-xs">Copy</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let currentMode = 'standard';
+
+    async function checkStatus() {
+      try {
+        const r = await fetch('/api/status');
+        const d = await r.json();
+        const apis = [d.gemini_ready ? 'Gemini' : null, d.groq_ready ? 'Groq' : null].filter(Boolean).join(' + ') || 'No API Key';
+        document.getElementById('statusBadge').textContent = 'Ready • ' + apis;
+      } catch (e) {
+        document.getElementById('statusBadge').textContent = 'Offline';
+      }
+    }
+    checkStatus();
+
+    function setMode(mode, btn) {
+      currentMode = mode;
+      document.querySelectorAll('.m-btn').forEach(b => {
+        b.className = 'm-btn px-2.5 py-1 rounded-full bg-slate-200 text-slate-700';
+      });
+      btn.className = mode === 'my_style'
+        ? 'm-btn px-2.5 py-1 rounded-full bg-indigo-600 text-white font-medium'
+        : 'm-btn px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium';
+      document.getElementById('styleBox').classList.toggle('hidden', mode !== 'my_style');
+    }
+
+    async function runParaphrase() {
+      const text = document.getElementById('inputText').value.trim();
+      const out = document.getElementById('outputBox');
+      const meta = document.getElementById('metaInfo');
+      const btn = document.getElementById('runBtn');
+      if (!text) return alert('Please paste some text first.');
+
+      btn.disabled = true;
+      btn.textContent = 'Working...';
+      out.textContent = 'Rewriting your text...';
+      meta.textContent = '';
+
+      try {
+        const freezeRaw = document.getElementById('freezeWords').value || '';
+        const res = await fetch('/api/paraphrase', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            mode: currentMode,
+            synonym_level: document.getElementById('synLevel').value,
+            freeze_words: freezeRaw.split(',').map(s => s.trim()).filter(Boolean),
+            custom_style: document.getElementById('styleSample').value || ''
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Error');
+        out.textContent = data.paraphrased_text;
+        meta.textContent = `${data.provider} • Changed ${data.change_percent}%`;
+      } catch (e) {
+        out.textContent = 'Error: ' + e.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Paraphrase';
+      }
+    }
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home():
+    return HTMLResponse(content=UI_HTML)
