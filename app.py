@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from typing import List, Optional
@@ -8,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.1.0")
+app = FastAPI(title="Citeloom • Academic Writing Suite", version="1.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -31,6 +32,11 @@ class ParaphraseRequest(BaseModel):
     hindi_to_english: bool = False
 
 
+class GrammarRequest(BaseModel):
+    text: str
+    style: str = "academic"  # academic | general | concise
+
+
 def build_system_prompt(
     mode: str,
     synonym_level: str,
@@ -49,7 +55,7 @@ def build_system_prompt(
         "my_style": (
             "Rewrite the input text STRICTLY in the user's personal writing style from their Style DNA sample. "
             "You MUST rephrase sentences—do NOT return the original text unchanged. "
-            "Match their sentence length, simplicity, and natural phrasing habits while fixing basic grammar so it stays readable."
+            "Match their sentence length, simplicity, and natural phrasing habits while keeping proper grammar."
         ),
     }
     syn_map = {
@@ -61,6 +67,7 @@ def build_system_prompt(
         "You are Citeloom, an expert academic paraphrasing assistant for university students and professors.",
         mode_guides.get(mode, mode_guides["standard"]),
         syn_map.get(synonym_level, syn_map["medium"]),
+        "Always use proper English capitalization and punctuation (capitalize the first word of every sentence, even if the user's style sample is lowercase).",
         "Preserve all citations (e.g., [1], [60, 64–66], (Smith et al., 2024)), numbers, units, and chemical/technical terms accurately.",
         "Return ONLY the rewritten text. Do not add introductions, explanations, or quotation marks.",
     ]
@@ -82,7 +89,7 @@ def build_system_prompt(
 async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float) -> tuple[str, str]:
     global WORKING_PROVIDER
     errors = []
-    async with httpx.AsyncClient(timeout=12.0) as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         # 1. Try cached fastest model first
         if WORKING_PROVIDER:
             kind, model = WORKING_PROVIDER
@@ -213,11 +220,50 @@ async def api_paraphrase(req: ParaphraseRequest):
     }
 
 
+@app.post("/api/grammar")
+async def api_grammar(req: GrammarRequest):
+    if len(req.text.strip().split()) < 2:
+        raise HTTPException(status_code=400, detail="Please enter at least 2 words.")
+
+    style_guide = {
+        "academic": "Use clear, formal academic grammar and punctuation. Keep technical terms and citations intact.",
+        "general": "Fix grammar, spelling, capitalization, and punctuation while keeping the original voice.",
+        "concise": "Fix all grammar/spelling errors and tighten wordy phrases without losing meaning.",
+    }.get(req.style, "Fix grammar, spelling, capitalization, and punctuation while keeping the original voice.")
+
+    sys_prompt = (
+        "You are Citeloom Grammar Checker, a precise university-level proofreader.\n"
+        f"{style_guide}\n"
+        "Preserve all citations (e.g., [1], [60, 64–66], (Smith, 2024)), numbers, units, and scientific names.\n"
+        "Return ONLY valid JSON with no markdown fences and no extra text, using this exact schema:\n"
+        '{"corrected_text": "...", "issues": [{"original": "...", "fix": "...", "type": "Grammar|Spelling|Punctuation|Clarity", "reason": "..."}]}'
+    )
+
+    raw, provider = await call_free_llm(sys_prompt, req.text.strip(), 0.2)
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+
+    try:
+        parsed = json.loads(cleaned)
+        corrected = str(parsed.get("corrected_text", req.text.strip())).strip()
+        issues = parsed.get("issues", [])
+        if not isinstance(issues, list):
+            issues = []
+    except Exception:
+        corrected = cleaned
+        issues = []
+
+    return {
+        "corrected_text": corrected,
+        "issues": issues,
+        "provider": provider,
+    }
+
+
 @app.get("/api/status")
 async def api_status():
     return {
         "status": "ok",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "gemini_ready": bool(GEMINI_API_KEY),
         "groq_ready": bool(GROQ_API_KEY),
     }
@@ -237,18 +283,25 @@ UI_HTML = """<!DOCTYPE html>
   <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="min-h-screen bg-slate-50 text-slate-800 flex flex-col">
-  <header class="h-14 bg-white border-b border-slate-200 px-5 flex items-center justify-between">
+  <header class="h-14 bg-white border-b border-slate-200 px-5 flex items-center justify-between gap-4">
     <div class="flex items-center gap-2.5">
       <div class="w-8 h-8 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center">C</div>
       <div>
         <span class="font-bold text-lg text-slate-900">Cite<span class="text-emerald-600">loom</span></span>
-        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.1</span>
+        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">citeloom.pushparajpal.in • v1.2</span>
       </div>
     </div>
-    <span id="statusBadge" class="text-xs px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">Checking engine...</span>
+
+    <nav class="flex items-center bg-slate-100 p-1 rounded-lg text-xs font-medium">
+      <button id="tabParaphrase" onclick="switchTool('paraphrase')" class="px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm">Paraphraser</button>
+      <button id="tabGrammar" onclick="switchTool('grammar')" class="px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900">Grammar Checker</button>
+    </nav>
+
+    <span id="statusBadge" class="text-xs px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 hidden md:inline-block">Checking...</span>
   </header>
 
-  <main class="flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+  <!-- TOOL 1: PARAPHRASER -->
+  <main id="toolParaphrase" class="flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
     <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
       <div class="p-3 border-b border-slate-100 bg-slate-50 flex flex-wrap items-center gap-1.5 text-xs">
         <button onclick="setMode('standard', this)" class="m-btn px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium">Standard</button>
@@ -265,7 +318,6 @@ UI_HTML = """<!DOCTYPE html>
         </select>
       </div>
 
-      <!-- Subject-wise Style DNA Box (saved in browser localStorage) -->
       <div id="styleBox" class="hidden p-3 bg-indigo-50 border-b border-indigo-100 space-y-2 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5">
@@ -312,9 +364,62 @@ UI_HTML = """<!DOCTYPE html>
     </section>
   </main>
 
+  <!-- TOOL 2: GRAMMAR CHECKER -->
+  <main id="toolGrammar" class="hidden flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-xs">
+        <span class="font-semibold text-slate-700">Input Text</span>
+        <select id="grammarStyle" class="border border-slate-200 rounded px-2 py-0.5 bg-white">
+          <option value="academic" selected>Academic Polish</option>
+          <option value="general">General Fix</option>
+          <option value="concise">Fix + Concise</option>
+        </select>
+      </div>
+      <textarea id="grammarInput" rows="12" placeholder="Paste your draft here to check grammar, spelling, capitalization, and punctuation..."
+        class="flex-1 w-full p-4 text-sm leading-relaxed resize-none focus:outline-none"></textarea>
+      <div class="p-3 border-t border-slate-100 flex items-center justify-between bg-white">
+        <span class="text-xs text-slate-400">Preserves citations & technical terms</span>
+        <button onclick="runGrammar()" id="grammarBtn"
+          class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">
+          Check Grammar
+        </button>
+      </div>
+    </section>
+
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
+      <div class="p-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-slate-800">Corrected Text</h2>
+        <span id="grammarMeta" class="text-xs text-slate-500"></span>
+      </div>
+      <div id="grammarOutput" class="p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-700 border-b border-slate-100 min-h-[180px]">
+        Your corrected text will appear here.
+      </div>
+      <div class="p-3 bg-slate-50 flex-1 overflow-y-auto max-h-64">
+        <h3 class="text-xs font-semibold text-slate-600 uppercase tracking-wide mb-2">Detected Issues & Fixes</h3>
+        <div id="issuesList" class="space-y-2 text-xs text-slate-600">No checks run yet.</div>
+      </div>
+      <div class="p-3 border-t border-slate-100 flex justify-end">
+        <button onclick="navigator.clipboard.writeText(document.getElementById('grammarOutput').innerText)"
+          class="px-4 py-1.5 rounded-lg bg-slate-800 text-white text-xs">Copy Corrected</button>
+      </div>
+    </section>
+  </main>
+
   <script>
     let currentMode = 'standard';
     const STORAGE_KEY = 'citeloom_style_profiles_v1';
+
+    function switchTool(tool) {
+      const isPara = tool === 'paraphrase';
+      document.getElementById('toolParaphrase').classList.toggle('hidden', !isPara);
+      document.getElementById('toolGrammar').classList.toggle('hidden', isPara);
+      document.getElementById('tabParaphrase').className = isPara
+        ? 'px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm'
+        : 'px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900';
+      document.getElementById('tabGrammar').className = !isPara
+        ? 'px-3 py-1.5 rounded-md bg-white text-emerald-700 shadow-sm'
+        : 'px-3 py-1.5 rounded-md text-slate-600 hover:text-slate-900';
+    }
 
     function getProfiles() {
       try {
@@ -441,6 +546,59 @@ UI_HTML = """<!DOCTYPE html>
       } finally {
         btn.disabled = false;
         btn.textContent = 'Paraphrase';
+      }
+    }
+
+    async function runGrammar() {
+      const text = document.getElementById('grammarInput').value.trim();
+      const out = document.getElementById('grammarOutput');
+      const meta = document.getElementById('grammarMeta');
+      const list = document.getElementById('issuesList');
+      const btn = document.getElementById('grammarBtn');
+      if (!text) return alert('Please paste some text first.');
+
+      btn.disabled = true;
+      btn.textContent = 'Checking...';
+      out.textContent = 'Checking grammar and punctuation...';
+      meta.textContent = '';
+      list.textContent = 'Analyzing...';
+
+      try {
+        const res = await fetch('/api/grammar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            style: document.getElementById('grammarStyle').value
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Error');
+        out.textContent = data.corrected_text;
+        const count = (data.issues || []).length;
+        meta.textContent = `${data.provider} • ${count} fix${count === 1 ? '' : 'es'}`;
+
+        if (count === 0) {
+          list.innerHTML = '<div class="p-2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">No major issues found! Your text looks clean.</div>';
+        } else {
+          list.innerHTML = data.issues.map(item => `
+            <div class="p-2.5 rounded-lg bg-white border border-slate-200">
+              <div class="flex items-center gap-2 mb-1">
+                <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold text-[10px]">${item.type || 'Fix'}</span>
+                <span class="line-through text-rose-600">${item.original || ''}</span>
+                <span class="text-slate-400">→</span>
+                <span class="font-semibold text-emerald-700">${item.fix || ''}</span>
+              </div>
+              <div class="text-slate-500 text-[11px]">${item.reason || ''}</div>
+            </div>
+          `).join('');
+        }
+      } catch (e) {
+        out.textContent = 'Error: ' + e.message;
+        list.textContent = '';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Check Grammar';
       }
     }
   </script>
